@@ -100,7 +100,7 @@ namespace prism
 		Result<std::string> Get(const Slice& key) { return Get(ReadOptions(), key); }
 		void GetAsyncCallback(AsyncRuntime& runtime,
 		    ReadOptions options,
-		    std::string key,
+		    const Slice& key,
 		    std::move_only_function<void(Result<std::string>)> completion);
 		Status Delete(const WriteOptions& options, const Slice& key);
 		Status Delete(const Slice& key) { return Delete(WriteOptions(), key); }
@@ -195,6 +195,7 @@ namespace prism
 		{
 			std::atomic<uint32_t> value{ 0 };
 		};
+		struct PointRead;
 		struct PointReadGuard
 		{
 			PointReadGuard() = default;

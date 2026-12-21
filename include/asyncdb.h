@@ -8,6 +8,11 @@
 #include "status.h"
 #include "write_batch.h"
 
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <exception>
+#include <optional>
 #include <coroutine>
 #include <memory>
 #include <string>
@@ -17,39 +22,15 @@ namespace prism
 	class Database;
 	class AsyncRuntime;
 
-	class AsyncGetOp
-	{
-	public:
-		struct State;
-		struct Awaiter
-		{
-			std::shared_ptr<State> state;
-
-			~Awaiter();
-			bool await_ready() const noexcept;
-			bool await_suspend(std::coroutine_handle<> handle) const;
-			Result<std::string> await_resume() const;
-		};
-
-		explicit AsyncGetOp(std::shared_ptr<State> state);
-		~AsyncGetOp();
-		AsyncGetOp(AsyncGetOp&&) noexcept;
-		AsyncGetOp& operator=(AsyncGetOp&&) noexcept;
-		AsyncGetOp(const AsyncGetOp&) = delete;
-		AsyncGetOp& operator=(const AsyncGetOp&) = delete;
-
-		Awaiter operator co_await() && noexcept;
-
-	private:
-		std::shared_ptr<State> state_;
-	};
+	class AsyncGetOp;
 
 	// AsyncDB: Asynchronous wrapper around the database handle.
 	//
 	// Design:
 	// - Wraps the synchronous Database handle behind private shared async state.
-	// - Reads enter AsyncRuntime::DbReadExecutor() from external callers and run
-	//   re-entrantly inline when a coroutine is already on a DBRead worker; writes
+	// - Point reads probe memory inline on the caller or CPU pool. Reads
+	//   starting on runtime-owned workers first transfer to the CPU pool.
+	//   Cold opens and block reads use the runtime's I/O facilities. Writes
 	//   enqueue on DBImpl's WriteCoordinator through AsyncWriteOp.
 	// - Provides a clean coroutine-based API (AsyncOp).
 	// - Snapshot uses the same cheap-copy Snapshot handle as the sync API.
@@ -89,6 +70,54 @@ namespace prism
 		AsyncDB(SharedState* state);
 
 		SharedState* state_ = nullptr;
+	};
+
+	// The request pins the DB as soon as GetAsync returns. The snapshot and
+	// data are read lazily at co_await, even if the AsyncDB handle is gone.
+	class AsyncGetOp
+	{
+	public:
+		struct Awaiter;
+		AsyncGetOp(AsyncGetOp&&) noexcept = default;
+		AsyncGetOp& operator=(AsyncGetOp&&) noexcept = default;
+		AsyncGetOp(const AsyncGetOp&) = delete;
+		AsyncGetOp& operator=(const AsyncGetOp&) = delete;
+		Awaiter operator co_await() && noexcept;
+
+	private:
+		friend class AsyncDB;
+		struct ReleaseRead
+		{
+			std::size_t shard;
+			void operator()(AsyncDB::SharedState* owner) const noexcept;
+		};
+
+		AsyncGetOp(AsyncDB::SharedState* owner, ReadOptions options, std::string key);
+		std::unique_ptr<AsyncDB::SharedState, ReleaseRead> owner_;
+		ReadOptions options_;
+		std::string key_;
+	};
+
+	// The coroutine frame owns the result and handshake. As with AsyncOp,
+	// the awaiting coroutine must stay alive until the operation completes.
+	struct AsyncGetOp::Awaiter
+	{
+		explicit Awaiter(AsyncGetOp&& request) noexcept;
+		bool await_ready() const noexcept { return false; }
+		bool await_suspend(std::coroutine_handle<> handle);
+		Result<std::string> await_resume();
+
+	private:
+		enum class Phase { kStarting, kSuspended, kCompleted };
+		void Run();
+		void Finish();
+
+		AsyncGetOp request_;
+		std::optional<Result<std::string>> result_;
+		std::exception_ptr exception_;
+		std::coroutine_handle<> continuation_;
+		std::chrono::steady_clock::time_point start_; // Used only by runtime metrics.
+		std::atomic<Phase> phase_{ Phase::kStarting };
 	};
 }
 

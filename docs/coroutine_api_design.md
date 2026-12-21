@@ -8,7 +8,6 @@ This document describes Prism's structured concurrency runtime, coroutine integr
 Layer 1: TaskScope — structured concurrency, stop propagation, join, quarantine
 Layer 2: AsyncRuntime — executor dispatch
   |-- CPU Executor (CpuThreadPool — CPU continuations, timers, reactor read resumes)
-  |-- DB Read Executor (BlockingExecutor — synchronous DBImpl::Get calls from AsyncDB)
   |-- DB Write Executor (SerialExecutor — WriteCoordinator drain)
   |-- Blocking I/O Executor (BlockingExecutor — file factories, metadata, fallback file I/O)
   |-- Compaction Executor (BlockingExecutor — background compaction/flush)
@@ -28,11 +27,11 @@ graph TD
     end
     subgraph L3["Layer 3 — Awaitable Bridge"]
         AOp["AsyncOp<T>"]
+        GOp["AsyncGetOp"]
         AWOp["AsyncWriteOp"]
     end
     subgraph L2["Layer 2 — Async Runtime"]
         CPU["cpu_executor"]
-        DBR["db_read_executor"]
         DBW["db_write_executor"]
         READ["blocking_io_executor"]
         COMP["compaction_executor"]
@@ -48,7 +47,9 @@ graph TD
     ADB --> AWOp
     AEnv --> AOp
     AF --> AOp
-    AOp --> DBR
+    ADB --> GOp
+    GOp -->|Cold open| READ
+    GOp -->|I/O completion| CPU
     AOp --> READ
     AOp --> COMP
     AOp --> SER
@@ -94,7 +95,6 @@ graph LR
 
     subgraph Execs["Executors"]
         READ["blocking_io_executor (4 thr)"]
-        DBREAD["db_read_executor (4 thr)"]
         DBWR["db_write_executor (1 thr)"]
         COMP["compaction_executor (1 thr)"]
         CPU["cpu_executor (N thr)"]
@@ -104,11 +104,11 @@ graph LR
     COMPACTION --> COMP
     IO --> READ
     DBOPEN --> READ
-    DBGET --> DBREAD
+    DBGET -->|Cold open| READ
+    DBGET -->|Resume after I/O| CPU
     DBWRITE --> DBWR
     WRITE --> SER
 
-    DBREAD -->|"inline AsyncOp resume"| DBREAD
     DBWR -->|"AsyncWriteOp resume"| DBWR
     READ -->|"inline AsyncOp resume"| READ
     SER -->|"inline AsyncOp resume"| SER
@@ -116,7 +116,6 @@ graph LR
 ```
 
 - **cpu_executor**: CPU-bound continuations, delayed work, affinity APIs, and reactor read coroutine resumes
-- **db_read_executor**: `AsyncDB::GetAsync`, because synchronous `DBImpl::Get` can block on table/cache work
 - **db_write_executor**: per-DB `WriteCoordinator` drain for `PutAsync`, `DeleteAsync`, `WriteAsync`, and sync `Database::Write`
 - **blocking_io_executor**: `AsyncEnv` blocking file I/O and filesystem metadata (ReadAtAsync, GetFileSizeAsync, etc.)
 - **compaction_executor**: background compaction/flush work with single-flight control
@@ -164,32 +163,42 @@ The `AsyncRuntime` is the central runtime container. Callers construct it explic
 | Executor            | Type                       | Threads         | Schedules                                                                    |
 | ------------------- | -------------------------- | --------------- | ---------------------------------------------------------------------------- |
 | `cpu_executor`      | `CpuThreadPool`            | N (caller-owned) | CPU continuations, timers, affinity, reactor read resumes                    |
-| `db_read_executor`  | `BlockingExecutor`         | 4               | `AsyncDB::GetAsync` synchronous `DBImpl::Get` work                           |
 | `db_write_executor` | `SerialExecutor`           | 1               | Per-DB `WriteCoordinator` drain and grouped WAL commit control               |
 | `blocking_io_executor`     | `BlockingExecutor`         | 4               | `AsyncEnv` file I/O — blocking reads and filesystem metadata                 |
 | `compaction_executor` | `BlockingExecutor`       | 1               | Background compaction/flush single-flight work                               |
 | `serial_file_executor`       | `SerialExecutor`               | 1               | FIFO-ordered `AsyncWritableFile` Append/Flush/Sync/Close                     |
 
-### Why Separate Lanes?
+### Point reads
 
-Without separation, a long-running compaction would occupy the same execution lane as foreground reads. The split ensures:
+`GetAsync` pins the database when the operation is created. At `co_await`,
+the caller or a CPU worker probes inline. Calls on a runtime-owned worker
+transfer to the CPU pool first so a sequence of hot reads cannot monopolize
+the write, file, blocking I/O or compaction worker. The awaiting coroutine
+must remain alive through completion. The awaiter stores its result and
+suspend/resume handshake in the frame.
 
-- **Foreground reads never wait behind compaction** — DB reads use their own lane
-- **DB writes are serialized deliberately** — `WriteCoordinator` owns grouped write ordering on a single write lane
-- **Compaction never blocks foreground progress** — compaction stays isolated on its own lane
-- **Single-flight compaction is enforced by `CompactionController`**, not by thread pool availability
+Both read drivers use the same stages.
 
-### DB Read and Write Lanes
+1. `PointRead::Probe` acquires a read view and resolves the snapshot once.
+   A value, tombstone, invalid snapshot or absence of candidate tables ends
+   the lookup. Only a remaining SST candidate needs table search state.
+2. `TableCursor` scans overlapping L0 files in version order and selects at
+   most one candidate per higher level. The async search retains the view,
+   encoded internal key and cursor across I/O.
+3. `Table::ProbeBlock` checks the index, filter and block cache. Only a
+   missing block needs a sync or async block read. Both paths seek newly
+   loaded data through `SeekLoadedBlock`.
 
-`AsyncDB::GetAsync` wraps work in an `AsyncOp` that receives the `db_read_executor`. At `await_suspend()`:
+Async cold opens run on blocking I/O workers. Block misses use a mapped
+view if available, otherwise the reactor or blocking fallback. After I/O,
+the search continues on the CPU pool. The search releases cache handles and
+the read guard before completing the operation.
 
-1. `AsyncOp` calls `db_read_executor.Submit(work)`
-2. The dedicated DB read executor runs the synchronous `DBImpl::Get` operation
-3. The completing worker runs the CAS handshake inline and calls `st->handle.resume()` directly
+### Writes
 
 `AsyncDB::{PutAsync,DeleteAsync,WriteAsync}` return `AsyncWriteOp` instead of generic `AsyncOp<Status>`. Awaiting an `AsyncWriteOp` enqueues a request into `DBImpl::WriteCoordinator`; the coordinator drains on `db_write_executor`, groups contiguous same-sync requests, writes one merged WAL record, and publishes visibility in order.
 
-This keeps synchronous DB reads and coordinated DB writes off the CPU continuation pool. `AsyncEnv` file I/O operations use `blocking_io_executor` (4 threads), and ordered writable-file operations use `serial_file_executor` (1 thread).
+`AsyncEnv` file I/O operations use `blocking_io_executor` (4 threads), and ordered writable-file operations use `serial_file_executor` (1 thread).
 
 ## 3. Core Abstraction: `AsyncOp<T>`
 
@@ -246,9 +255,9 @@ Database writes (appends to logs or SSTables) must be strictly ordered. `AsyncWr
 - **Snapshots**: Call `db.CaptureSnapshot()` to obtain a synchronous RAII `Snapshot` handle declared in `include/snapshot.h`. This handle is cheap to copy and can be passed into `ReadOptions` for async reads.
 - **Operations**: `GetAsync`, `PutAsync`, `DeleteAsync`, and `WriteAsync` are the primary entry points.
 
-### Implementation (Offload Model)
+### Execution
 
-- **Runtime dispatch**: `OpenAsync` routes to `blocking_io_executor`; `GetAsync` routes to `db_read_executor`; write methods return `AsyncWriteOp` and enqueue into `WriteCoordinator`. `AsyncEnv` file factory, metadata, and blocking fallback operations route to `blocking_io_executor`. Order-sensitive writable-file operations route to `serial_file_executor`.
+- **Runtime dispatch**: `OpenAsync` routes to `blocking_io_executor`; `GetAsync` uses the point read protocol; write methods return `AsyncWriteOp` and enqueue into `WriteCoordinator`. `AsyncEnv` file factory, metadata, and blocking fallback operations route to `blocking_io_executor`. Order-sensitive writable-file operations route to `serial_file_executor`.
 - **Structured writes**: The write path is no longer "run one synchronous write lambda on an executor"; it is queueing, grouping, WAL append/sync, and visibility publication under coordinator control.
 - **Snapshot Safety**: Since SSTables are immutable and MemTables use sequence-number-based MVCC, a `Snapshot` obtained from the sync engine is safe to use across execution boundaries.
 
@@ -308,18 +317,17 @@ auto value = co_await db.GetAsync(read_options, "k");
 
 ### Completed
 
-1. **Lane-isolated runtime model** — `db_read_executor` + `db_write_executor` + `blocking_io_executor` + `compaction_executor` + `serial_file_executor`, with CPU continuations kept separate from blocking work
+1. **Lane-isolated runtime model** — `db_write_executor` + `blocking_io_executor` + `compaction_executor` + `serial_file_executor`, with CPU continuations kept separate from blocking work
 2. **CompactionController** — DB-owned single-flight compaction lane backed by `BlockingExecutor`
 3. **TaskScope and structured concurrency** — `StopSource` / `StopToken` (chainable), `Quarantine`, `OperationState<T>` for structured task lifecycle
 4. **`Env::Schedule()` / `StartThread()` migration** — DB core no longer uses them; retained as POSIX-background facility in PosixEnv
 5. **SerialExecutor migration** — `AsyncWritableFile` now uses `SerialExecutor` executor for FIFO-ordered file writes
 6. **Internal cancellation** — `StopSource` propagation through `TaskScope` quarantine and `CompactionController` stop tokens
 7. **Backend selection and metrics** — `BackendSelect()` unifies routing; `RuntimeMetrics` provides executor-level counters
-8. **io_uring backend** — future work outside the VTune remediation scope; current async reads use executor-lane offload
+8. **Point reads** share memory probes and use asynchronous I/O on cache misses when available.
 
 ### Deferred
 
 9. **Public cancellation API**: Expose user-facing `Cancel()` on `AsyncDB` operations.
-10. **Full-engine async rewrite**: Core `DBImpl` remains sync; `AsyncDB` is an offload wrapper.
+10. **Write scheduling** can advance on flush completion and pressure relief events.
 11. **Async Iterators**: Implement `AsyncIterator` to allow non-blocking range scans.
-12. **Granular Async (Phase B)**: Modify `AsyncDB` to check MemTable and Immutable MemTable synchronously; only offload disk reads (SSTable) to the blocking executor.

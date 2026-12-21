@@ -21,7 +21,6 @@ namespace prism
 	enum class BlockingExecutorRole
 	{
 		kGeneric,
-		kDbRead,
 		kBlockingIo,
 		kCompaction,
 	};
@@ -152,16 +151,10 @@ namespace prism
 
 	struct AsyncRuntimeOptions
 	{
-		std::size_t db_read_threads = 4;
-		std::size_t db_threads = 4;
 		std::size_t blocking_io_threads = 4;
-		// Total budget for runtime-owned lane threads: db-read + blocking-io
-		// workers plus the three single-thread serial lanes (write, compaction,
-		// serial file). 0 = uncapped, the per-lane counts apply (11 threads by
-		// default). When the requested total exceeds the budget, the parallel
-		// lanes are scaled down proportionally with a minimum of one worker
-		// each; serial lanes stay dedicated. Effective minimum is 5. The
-		// caller-owned CPU pool and the optional reactor pump are not counted.
+		// Budget for blocking I/O plus one worker each for writes, compaction
+		// and ordered file operations. Zero is uncapped. The minimum is four.
+		// The caller-owned CPU pool and optional reactor pump are excluded.
 		std::size_t max_lane_threads = 0;
 	};
 
@@ -176,8 +169,6 @@ namespace prism
 		AsyncRuntime& operator=(AsyncRuntime&&) = delete;
 
 		CpuThreadPool& CpuExecutor() noexcept { return cpu_executor_; }
-		BlockingExecutor& DbReadExecutor() noexcept { return db_read_executor_; }
-		BlockingExecutor& DbExecutor() noexcept { return db_read_executor_; }
 		SerialExecutor& DbWriteExecutor() noexcept { return db_write_executor_; }
 		BlockingExecutor& BlockingIoExecutor() noexcept { return blocking_io_executor_; }
 		BlockingExecutor& CompactionExecutor() noexcept { return compaction_executor_; }
@@ -187,15 +178,14 @@ namespace prism
 		const CpuThreadPool& CpuExecutor() const noexcept { return cpu_executor_; }
 		bool IsCurrentWorker() const noexcept;
 		// Number of threads owned by this runtime's lane executors
-		// (read + blocking-io + write + compaction + serial-file).
+		// (blocking-io + write + compaction + serial-file).
 		std::size_t LaneThreadCount() const noexcept
 		{
-			return db_read_executor_.WorkerCount() + blocking_io_executor_.WorkerCount() + compaction_executor_.WorkerCount() + 2;
+			return blocking_io_executor_.WorkerCount() + compaction_executor_.WorkerCount() + 2;
 		}
 
 	private:
 		CpuThreadPool& cpu_executor_;
-		BlockingExecutor db_read_executor_;
 		SerialExecutor db_write_executor_;
 		BlockingExecutor blocking_io_executor_;
 		IoDispatcher io_dispatcher_;

@@ -17,14 +17,6 @@ namespace prism
 		shutdown_wait_count.store(0, std::memory_order_relaxed);
 		shutdown_wait_duration_us.store(0, std::memory_order_relaxed);
 
-		db_read_jobs_submitted.store(0, std::memory_order_relaxed);
-		db_read_jobs_completed.store(0, std::memory_order_relaxed);
-		db_read_peak_queue_depth.store(0, std::memory_order_relaxed);
-		db_read_enqueue_wait_total_us.store(0, std::memory_order_relaxed);
-		db_read_exec_time_total_us.store(0, std::memory_order_relaxed);
-		db_read_steal_attempts.store(0, std::memory_order_relaxed);
-		db_read_steal_successes.store(0, std::memory_order_relaxed);
-
 		blocking_io_jobs_submitted.store(0, std::memory_order_relaxed);
 		blocking_io_jobs_completed.store(0, std::memory_order_relaxed);
 		blocking_io_peak_queue_depth.store(0, std::memory_order_relaxed);
@@ -101,7 +93,6 @@ namespace prism
 	void RuntimeMetrics::PrintMetrics() const noexcept
 	{
 #ifdef PRISM_RUNTIME_METRICS
-		const auto db_read_completed = db_read_jobs_completed.load(std::memory_order_relaxed);
 		const auto blocking_io_completed = blocking_io_jobs_completed.load(std::memory_order_relaxed);
 		const auto wal_inflight_count = async_wal_inflight_count.load(std::memory_order_relaxed);
 		const auto write_group_count = write_groups_completed.load(std::memory_order_relaxed);
@@ -109,23 +100,12 @@ namespace prism
 		const auto write_apply_stage_count = write_apply_count.load(std::memory_order_relaxed);
 		const auto write_publish_count = write_publish_mutex_count.load(std::memory_order_relaxed);
 		const auto write_commit_stage_count = write_commit_count.load(std::memory_order_relaxed);
-		auto read_in_flight = db_read_jobs_submitted.load(std::memory_order_relaxed) - db_read_completed;
 		auto blocking_io_in_flight = blocking_io_jobs_submitted.load(std::memory_order_relaxed) - blocking_io_completed;
 		auto compaction_in_flight = compaction_queue_jobs_submitted.load(std::memory_order_relaxed)
 		    - compaction_queue_jobs_completed.load(std::memory_order_relaxed);
 
 		std::fprintf(stderr,
 		    "--- RuntimeMetrics ---\n"
-		    "db_read_jobs_submitted:     %lu\n"
-		    "db_read_jobs_completed:     %lu\n"
-		    "db_read_in_flight:          %lu\n"
-		    "db_read_peak_queue_depth:   %lu\n"
-		    "db_read_enqueue_wait_total_us: %lu\n"
-		    "db_read_exec_time_total_us: %lu\n"
-		    "db_read_avg_wait_us:        %.1f\n"
-		    "db_read_avg_exec_us:        %.1f\n"
-		    "db_read_steal_attempts:     %lu\n"
-		    "db_read_steal_successes:    %lu\n"
 		    "blocking_io_jobs_submitted: %lu\n"
 		    "blocking_io_jobs_completed: %lu\n"
 		    "blocking_io_in_flight:      %lu\n"
@@ -192,19 +172,6 @@ namespace prism
 		    "steal_successes:            %lu\n"
 		    "worker_local_jobs_completed:%lu\n"
 		    "stolen_jobs_completed:      %lu\n",
-		    static_cast<unsigned long>(db_read_jobs_submitted.load(std::memory_order_relaxed)),
-		    static_cast<unsigned long>(db_read_completed), static_cast<unsigned long>(read_in_flight),
-		    static_cast<unsigned long>(db_read_peak_queue_depth.load(std::memory_order_relaxed)),
-		    static_cast<unsigned long>(db_read_enqueue_wait_total_us.load(std::memory_order_relaxed)),
-		    static_cast<unsigned long>(db_read_exec_time_total_us.load(std::memory_order_relaxed)),
-		    db_read_completed > 0 ? static_cast<double>(db_read_enqueue_wait_total_us.load(std::memory_order_relaxed))
-		            / static_cast<double>(db_read_completed)
-		                          : 0.0,
-		    db_read_completed > 0
-		        ? static_cast<double>(db_read_exec_time_total_us.load(std::memory_order_relaxed)) / static_cast<double>(db_read_completed)
-		        : 0.0,
-		    static_cast<unsigned long>(db_read_steal_attempts.load(std::memory_order_relaxed)),
-		    static_cast<unsigned long>(db_read_steal_successes.load(std::memory_order_relaxed)),
 		    static_cast<unsigned long>(blocking_io_jobs_submitted.load(std::memory_order_relaxed)),
 		    static_cast<unsigned long>(blocking_io_completed), static_cast<unsigned long>(blocking_io_in_flight),
 		    static_cast<unsigned long>(blocking_io_peak_queue_depth.load(std::memory_order_relaxed)),

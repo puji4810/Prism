@@ -1,13 +1,7 @@
 // runtime_lane_test.cpp -- Regression tests for lane isolation
 //
-// Verifies that the separate read and compaction executors are wired
-// correctly, foreground reads make progress during compaction, compaction
-// remains single-flight, and coroutine wakeups are never lost under the
-// split-executor architecture.
-//
-// These tests are regression guardrails: any future refactoring that would
-// silently collapse the read and compaction lanes back into a single executor
-// will fail one or more of these tests.
+// Check progress and queue behavior across blocking I/O, CPU, write and
+// compaction workers, including configurations with tight thread budgets.
 
 #include "async_runtime.h"
 #include "compaction_controller.h"
@@ -63,26 +57,13 @@ namespace prism::tests
 	}
 
 	// ===========================================================================
-	// Test 1: Read Lane Isolation Verification
-	//
-	// Confirms that db_read_executor, blocking_io_executor, db_write_executor,
-	// and compaction_executor are distinct physical
-	// lanes, while their scheduler adapters remain simple submit-only views.
-	// ===========================================================================
-	TEST(RuntimeLaneTest, ReadAndCompactionExecutorsAreSeparate)
+	// Test 1: Blocking I/O, writes and compaction use separate workers.
+	TEST(RuntimeLaneTest, IoAndCompactionExecutorsAreSeparate)
 	{
 		CpuThreadPool scheduler(2);
 		AsyncRuntime runtime(scheduler);
 
-		EXPECT_NE(&runtime.DbReadExecutor(), &runtime.BlockingIoExecutor());
-		EXPECT_NE(&runtime.DbReadExecutor(), &runtime.CompactionExecutor());
 		EXPECT_NE(&runtime.BlockingIoExecutor(), &runtime.CompactionExecutor());
-
-		{
-			std::binary_semaphore done(0);
-			runtime.DbReadExecutor().Submit([&done] { done.release(); });
-			EXPECT_TRUE(done.try_acquire_for(5s));
-		}
 
 		{
 			std::binary_semaphore done(0);
@@ -106,23 +87,23 @@ namespace prism::tests
 		}
 	}
 
-	TEST(RuntimeLaneTest, DbReadReentrantWorkCanRunInline)
+	TEST(RuntimeLaneTest, BlockingIoReentrantWorkCanRunInline)
 	{
 		CpuThreadPool scheduler(1);
 		AsyncRuntimeOptions options;
-		options.db_read_threads = 1;
+		options.blocking_io_threads = 1;
 		AsyncRuntime runtime(scheduler, options);
 
 		std::binary_semaphore done(0);
 		std::atomic<int> step{ 0 };
 		bool external_ran = false;
-		EXPECT_FALSE(runtime.DbReadExecutor().TryRunInline([&] { external_ran = true; }));
+		EXPECT_FALSE(runtime.BlockingIoExecutor().TryRunInline([&] { external_ran = true; }));
 		EXPECT_FALSE(external_ran);
-		runtime.DbReadExecutor().Submit([&] {
-			EXPECT_TRUE(runtime.DbReadExecutor().IsCurrentWorker());
+		runtime.BlockingIoExecutor().Submit([&] {
+			EXPECT_TRUE(runtime.BlockingIoExecutor().IsCurrentWorker());
 			step.store(1, std::memory_order_relaxed);
-			EXPECT_TRUE(runtime.DbReadExecutor().TryRunInline([&] {
-				EXPECT_TRUE(runtime.DbReadExecutor().IsCurrentWorker());
+			EXPECT_TRUE(runtime.BlockingIoExecutor().TryRunInline([&] {
+				EXPECT_TRUE(runtime.BlockingIoExecutor().IsCurrentWorker());
 				EXPECT_EQ(step.load(std::memory_order_relaxed), 1);
 				step.store(2, std::memory_order_relaxed);
 			}));
@@ -159,7 +140,7 @@ namespace prism::tests
 		ASSERT_TRUE(compaction_started.try_acquire_for(5s));
 
 		std::binary_semaphore read_done(0);
-		runtime.DbReadExecutor().Submit([&read_done] { read_done.release(); });
+		runtime.CpuExecutor().Submit([&read_done] { read_done.release(); });
 
 		EXPECT_TRUE(read_done.try_acquire_for(5s)) << "foreground read was blocked behind compaction — lane isolation broken";
 
@@ -193,7 +174,7 @@ namespace prism::tests
 
 		std::binary_semaphore foreground_done(0);
 		runtime.CpuExecutor().Submit([&] { foreground_done.release(); });
-		EXPECT_TRUE(foreground_done.try_acquire_for(5s)) << "foreground DB work was blocked behind read-lane work";
+		EXPECT_TRUE(foreground_done.try_acquire_for(5s)) << "foreground DB work was blocked behind blocking I/O work";
 
 		for (int i = 0; i < kReadWorkers; ++i)
 		{
@@ -250,7 +231,7 @@ namespace prism::tests
 	// ===========================================================================
 	// Test 4: No Lost Wakeups Under Lane Isolation
 	//
-	// Verifies that work submitted concurrently to the read lane and the
+	// Verifies that work submitted concurrently to blocking I/O and the
 	// compaction lane both complete correctly (no lost wakeups).  Uses
 	// semaphore-based synchronization to avoid ASan false positives from
 	// coroutine cross-thread stack access.
@@ -261,45 +242,40 @@ namespace prism::tests
 	// ===========================================================================
 	TEST(RuntimeLaneTest, NoLostWakeupsWithSeparateLanes)
 	{
-		CpuThreadPool scheduler(4);
-		AsyncRuntime runtime(scheduler);
-
 		constexpr int kNumWorkItems = 100;
 		std::atomic<int> read_counter{ 0 };
 		std::atomic<int> compaction_counter{ 0 };
+		std::atomic<int> reads_left{ kNumWorkItems };
+		std::atomic<int> compactions_left{ kNumWorkItems };
 		std::binary_semaphore read_all_done(0);
 		std::binary_semaphore compaction_all_done(0);
+		CpuThreadPool scheduler(4);
+		AsyncRuntime runtime(scheduler);
 
+		// Shards can finish out of order. The last submitted job may finish
+		// while other workers are still updating the sum.
 		for (int i = 0; i < kNumWorkItems; ++i)
 		{
-			runtime.BlockingIoExecutor().Submit([&read_counter, i, &read_all_done, kNumWorkItems] {
+			runtime.BlockingIoExecutor().Submit([&, i] {
 				read_counter.fetch_add(i, std::memory_order_relaxed);
-				if (i == kNumWorkItems - 1)
-				{
+				if (reads_left.fetch_sub(1, std::memory_order_acq_rel) == 1)
 					read_all_done.release();
-				}
 			});
-		}
-
-		for (int i = 0; i < kNumWorkItems; ++i)
-		{
-			runtime.CompactionExecutor().Submit([&compaction_counter, i, &compaction_all_done, kNumWorkItems] {
+			runtime.CompactionExecutor().Submit([&, i] {
 				compaction_counter.fetch_add(i * 2, std::memory_order_relaxed);
-				if (i == kNumWorkItems - 1)
-				{
+				if (compactions_left.fetch_sub(1, std::memory_order_acq_rel) == 1)
 					compaction_all_done.release();
-				}
 			});
 		}
 
-		EXPECT_TRUE(read_all_done.try_acquire_for(10s)) << "read-lane work did not complete — possible lost wakeup";
+		EXPECT_TRUE(read_all_done.try_acquire_for(10s)) << "blocking I/O work did not complete — possible lost wakeup";
 		EXPECT_TRUE(compaction_all_done.try_acquire_for(10s)) << "compaction-lane work did not complete — possible lost wakeup";
 
 		constexpr int kExpectedReadSum = kNumWorkItems * (kNumWorkItems - 1) / 2;
 		constexpr int kExpectedCompactionSum = kNumWorkItems * (kNumWorkItems - 1) / 2 * 2;
 
 		EXPECT_EQ(read_counter.load(), kExpectedReadSum)
-		    << "read-lane work produced wrong result — possible lost wakeup or double-execution";
+		    << "blocking I/O work produced wrong result — possible lost wakeup or double-execution";
 		EXPECT_EQ(compaction_counter.load(), kExpectedCompactionSum)
 		    << "compaction-lane work produced wrong result — possible lost wakeup or double-execution";
 	}
@@ -342,37 +318,29 @@ TEST(RuntimeLaneTest, BlockingFanoutWakesSleepingPeers)
 
 // ===========================================================================
 // Test 5: Overall Lane Thread Budget
-//
-// AsyncRuntimeOptions::max_lane_threads caps the total number of runtime-owned
-// lane threads. Without a budget the default is 4 read + 4 blocking-I/O +
-// 3 serial workers = 11; under a budget the parallel lanes scale down while
-// every lane keeps making progress.
 // ===========================================================================
 TEST(RuntimeLaneTest, DefaultLaneCountIsUncappedWithoutBudget)
 {
 	CpuThreadPool scheduler(2);
 	AsyncRuntime runtime(scheduler);
 
-	EXPECT_EQ(runtime.LaneThreadCount(), 11);
-	EXPECT_EQ(runtime.DbReadExecutor().WorkerCount(), 4);
+	EXPECT_EQ(runtime.LaneThreadCount(), 7);
 	EXPECT_EQ(runtime.BlockingIoExecutor().WorkerCount(), 4);
 	EXPECT_EQ(runtime.CompactionExecutor().WorkerCount(), 1);
 }
 
-TEST(RuntimeLaneTest, LaneThreadBudgetScalesParallelLanes)
+TEST(RuntimeLaneTest, LaneThreadBudgetCapsBlockingIo)
 {
 	CpuThreadPool scheduler(2);
 	AsyncRuntimeOptions options;
-	options.max_lane_threads = 8;
+	options.max_lane_threads = 5;
 	AsyncRuntime runtime(scheduler, options);
 
-	// 8 total = 3 serial + 5 split between read and blocking-io.
-	EXPECT_EQ(runtime.LaneThreadCount(), 8);
-	EXPECT_EQ(runtime.DbReadExecutor().WorkerCount(), 3);
+	EXPECT_EQ(runtime.LaneThreadCount(), 5);
 	EXPECT_EQ(runtime.BlockingIoExecutor().WorkerCount(), 2);
 	EXPECT_EQ(runtime.CompactionExecutor().WorkerCount(), 1);
 
-	for (auto* executor : { &runtime.DbReadExecutor(), &runtime.BlockingIoExecutor(), &runtime.CompactionExecutor() })
+	for (auto* executor : { &runtime.BlockingIoExecutor(), &runtime.CompactionExecutor() })
 	{
 		std::binary_semaphore done(0);
 		executor->Submit([&done] { done.release(); });
@@ -387,43 +355,19 @@ TEST(RuntimeLaneTest, LaneThreadBudgetBelowMinimumKeepsMinimumLanes)
 	options.max_lane_threads = 2;
 	AsyncRuntime runtime(scheduler, options);
 
-	// Serial lanes stay dedicated; each parallel lane keeps one worker.
-	EXPECT_EQ(runtime.LaneThreadCount(), 5);
-	EXPECT_EQ(runtime.DbReadExecutor().WorkerCount(), 1);
+	EXPECT_EQ(runtime.LaneThreadCount(), 4);
 	EXPECT_EQ(runtime.BlockingIoExecutor().WorkerCount(), 1);
 }
 
-// Regression: a requested 0 still costs one worker (lanes clamp to a single
-// thread), so the budget comparison must use normalized counts — raw
-// 0+8+3=11>8 looks fine only if the request is left unnormalized, spawning
-// 1+8+3 threads. The scaled split must also keep read at one worker minimum
-// without exceeding the budget.
-TEST(RuntimeLaneTest, LaneThreadBudgetNormalizesZeroLaneRequests)
+TEST(RuntimeLaneTest, LaneThreadBudgetNormalizesZeroIoWorkers)
 {
 	CpuThreadPool scheduler(2);
-
-	{
-		AsyncRuntimeOptions options;
-		options.db_read_threads = 0;
-		options.blocking_io_threads = 8;
-		options.max_lane_threads = 8;
-		AsyncRuntime runtime(scheduler, options);
-
-		EXPECT_EQ(runtime.LaneThreadCount(), 8);
-		EXPECT_EQ(runtime.DbReadExecutor().WorkerCount(), 1);
-		EXPECT_EQ(runtime.BlockingIoExecutor().WorkerCount(), 4);
-	}
-	{
-		AsyncRuntimeOptions options;
-		options.db_read_threads = 0;
-		options.blocking_io_threads = 4;
-		options.max_lane_threads = 7;
-		AsyncRuntime runtime(scheduler, options);
-
-		EXPECT_EQ(runtime.LaneThreadCount(), 7);
-		EXPECT_EQ(runtime.DbReadExecutor().WorkerCount(), 1);
-		EXPECT_EQ(runtime.BlockingIoExecutor().WorkerCount(), 3);
-	}
+	AsyncRuntimeOptions options;
+	options.blocking_io_threads = 0;
+	options.max_lane_threads = 8;
+	AsyncRuntime runtime(scheduler, options);
+	EXPECT_EQ(runtime.LaneThreadCount(), 4);
+	EXPECT_EQ(runtime.BlockingIoExecutor().WorkerCount(), 1);
 }
 
 } // namespace prism::tests

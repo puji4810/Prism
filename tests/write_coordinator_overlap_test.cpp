@@ -118,7 +118,6 @@ TEST(WriteCoordinatorOverlapTest, OverlapsNextWalWithPreviousGroupContinuation)
 		WalOverlapEnv env(Env::Default(), control);
 		CpuThreadPool scheduler(4);
 		AsyncRuntimeOptions runtime_options;
-		runtime_options.db_read_threads = 2;
 		runtime_options.blocking_io_threads = 2;
 		AsyncRuntime runtime(scheduler, runtime_options);
 
@@ -191,7 +190,6 @@ TEST(WriteCoordinatorOverlapTest, AppliesOneMergedBatchPerWriteGroup)
 		WalOverlapEnv env(Env::Default(), control);
 		CpuThreadPool scheduler(4);
 		AsyncRuntimeOptions runtime_options;
-		runtime_options.db_read_threads = 2;
 		runtime_options.blocking_io_threads = 2;
 		AsyncRuntime runtime(scheduler, runtime_options);
 

@@ -18,17 +18,6 @@ namespace prism
 		std::atomic<std::size_t> shutdown_wait_count{ 0 };
 		std::atomic<uint64_t> shutdown_wait_duration_us{ 0 };
 
-		// Foreground DB read-lane queue metrics — instrumented via PRISM_RUNTIME_METRICS
-		// #ifdef. When PRISM_RUNTIME_METRICS is NOT defined, these counters remain at
-		// 0 and the BlockingExecutor hot-path is identical to uninstrumented code.
-		std::atomic<uint64_t> db_read_jobs_submitted{ 0 };
-		std::atomic<uint64_t> db_read_jobs_completed{ 0 };
-		std::atomic<uint64_t> db_read_peak_queue_depth{ 0 };
-		std::atomic<uint64_t> db_read_enqueue_wait_total_us{ 0 };
-		std::atomic<uint64_t> db_read_exec_time_total_us{ 0 };
-		std::atomic<uint64_t> db_read_steal_attempts{ 0 };
-		std::atomic<uint64_t> db_read_steal_successes{ 0 };
-
 		// Blocking file-I/O lane queue metrics.
 		std::atomic<uint64_t> blocking_io_jobs_submitted{ 0 };
 		std::atomic<uint64_t> blocking_io_jobs_completed{ 0 };

@@ -412,7 +412,6 @@ Each `AsyncRuntime` references a caller-owned CPU pool and owns the blocking lan
 | Executor | Type | Threads | Purpose |
 |----------|------|---------|---------|
 | `cpu_executor` | `CpuThreadPool` | N workers | CPU-bound continuations, delayed tasks, and reactor read resumes |
-| `db_read_executor` | `BlockingExecutor` | 4 | AsyncDB synchronous `DBImpl::Get` work |
 | `db_write_executor` | `SerialExecutor` | 1 worker | Per-DB `WriteCoordinator` drain and group commit control |
 | `blocking_io_executor` | `BlockingExecutor` | 4 | File factory calls, metadata operations, and blocking file-I/O fallbacks |
 | `compaction_executor` | `BlockingExecutor` | 1 | Background compaction and flush (single-flight) |
@@ -424,12 +423,11 @@ The `CpuThreadPool` must outlive the runtime. The remaining executors are constr
 
 `AsyncOp` stores an `ExecutorRef`, a non-owning submit thunk to the concrete executor chosen by the public async API.
 
-**AsyncDB reads** use `DbReadExecutor()`:
-```
-runtime.DbReadExecutor().Submit(job)
-  -> BlockingExecutor(db_read role)
-```
-Work executes on the DB read lane because `DBImpl::Get` can block on table reads, cache misses, and DB metadata locks. The completing worker runs the suspend/resume handshake inline.
+**Point reads** share snapshot resolution, memory probes and SST selection.
+`Database::Get` can read a missing block synchronously. `AsyncDB::GetAsync`
+probes inline on the caller or CPU pool and hands cold table opens to
+`BlockingIoExecutor()`. Block reads use a mapped view when available, then
+the reactor or blocking fallback. See the [read protocol](coroutine_api_design.md#point-reads).
 
 **AsyncDB writes** use `AsyncWriteOp` and the per-DB `WriteCoordinator`:
 ```
@@ -454,16 +452,13 @@ runtime.SerialFileExecutor().Submit(job)
 
 Reactor-backed random-access reads complete on the I/O pump and schedule the awaiting coroutine back onto `CpuExecutor()`. Compaction submits to `CompactionExecutor()` so background merge work never competes with DB, blocking file I/O, or CPU continuation lanes.
 
-### Why Reads and Compaction Are Isolated
+### Foreground and background progress
 
-**Before lane isolation**, a single `BlockingExecutor(1)` serialized both reads and compaction. Under read-heavy load the compaction queue could stall behind thousands of read operations, and conversely a long compaction job would block all foreground reads. VTune profiling showed peak queue depths of 23/24 with context-switch counts over 1.1M per benchmark run.
-
-**After lane isolation**:
-- Reads scale on a multi-threaded `BlockingExecutor(4)`
-- Compaction stays isolated on its own `BlockingExecutor(1)`
-- SerialExecutor guarantees ordered file writes without blocking either lane
-
-**Result**: Throughput on read-heavy workloads improved from 388,990 ops/s to 1,138,247 ops/s (2.93x). Context-switches dropped 87%, and task-clock per run fell 45%. The blocking I/O lane now peaks at 23/24 utilization without fallback-to-blocking events, while the compaction lane maintains zero queue depth because it runs independently.
+The runtime owns seven workers by default, excluding the CPU pool and optional
+I/O pump. A thread budget limits blocking I/O to the remaining slots after
+reserving one worker each for writes, compaction and file ordering. Every lane
+retains at least one worker. Flush and compaction can therefore run while
+writers wait for room and cold table opens occupy blocking I/O workers.
 
 ### Instrumentation
 

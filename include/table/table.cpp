@@ -147,6 +147,20 @@ namespace prism
 		cache->Release(handle);
 	}
 
+	// The cache key is a pair of fixed-width integers. Keep it on the stack
+	// for hits and rebuild it from the offset only when inserting a new block.
+	struct BlockCacheKey
+	{
+		char bytes[16];
+
+		BlockCacheKey(uint64_t table_id, uint64_t offset)
+		{
+			EncodeFixed64(bytes, table_id);
+			EncodeFixed64(bytes + 8, offset);
+		}
+		Slice slice() const { return Slice(bytes, sizeof(bytes)); }
+	};
+
 	Iterator* Table::BlockReaderByHandle(Table* table, const ReadOptions& options, const BlockHandle& handle)
 	{
 		Cache* block_cache = table->rep_->options.block_cache;
@@ -156,10 +170,8 @@ namespace prism
 		BlockContents contents;
 		if (block_cache != nullptr)
 		{
-			char cache_key_buffer[16];
-			EncodeFixed64(cache_key_buffer, table->rep_->cache_id);
-			EncodeFixed64(cache_key_buffer + 8, handle.offset());
-			Slice key(cache_key_buffer, sizeof(cache_key_buffer));
+			const BlockCacheKey cache_key(table->rep_->cache_id, handle.offset());
+			const Slice key = cache_key.slice();
 
 			cache_handle = block_cache->Lookup(key);
 			if (cache_handle != nullptr)
@@ -218,139 +230,84 @@ namespace prism
 		return table->BlockReaderByHandle(table, options, handle);
 	}
 
+	std::optional<Status> Table::ProbeBlock(const Slice& key, void* arg, HandleResult handle_result, BlockHandle& handle)
+	{
+		Slice encoded;
+		bool found = false;
+		Status status = rep_->index_block->Seek(rep_->options.comparator, key, &encoded, &SaveSeekValue, &found);
+		if (!status.ok() || !found)
+			return status;
+
+		status = handle.DecodeFrom(encoded);
+		if (!status.ok() || (rep_->filter && !rep_->filter->KeyMayMatch(handle.offset(), key)))
+			return status;
+
+		auto* cache = rep_->options.block_cache;
+		if (cache != nullptr)
+		{
+			const BlockCacheKey cache_key(rep_->cache_id, handle.offset());
+			if (auto* entry = cache->Lookup(cache_key.slice()))
+			{
+				auto* block = static_cast<Block*>(cache->Value(entry));
+				status = block->Seek(rep_->options.comparator, key, arg, handle_result, &found);
+				cache->Release(entry);
+				return status;
+			}
+		}
+		return std::nullopt;
+	}
+
+	Status Table::SeekLoadedBlock(const BlockContents& contents, const BlockHandle& handle, bool fill_cache,
+	    const Slice& key, void* arg, HandleResult handle_result)
+	{
+		bool found = false;
+		auto* cache = rep_->options.block_cache;
+		if (cache == nullptr || !contents.cachable || !fill_cache)
+		{
+			Block block(contents);
+			return block.Seek(rep_->options.comparator, key, arg, handle_result, &found);
+		}
+
+		const BlockCacheKey cache_key(rep_->cache_id, handle.offset());
+		auto* block = new Block(contents);
+		auto* entry = cache->Insert(cache_key.slice(), block, block->size(), &DeleteCachedBlock);
+		Status status = block->Seek(rep_->options.comparator, key, arg, handle_result, &found);
+		cache->Release(entry);
+		return status;
+	}
+
 	Status Table::InternalGet(const ReadOptions& options, const Slice& key, void* arg, HandleResult handle_result)
 	{
-		Status s;
 		BlockHandle handle;
-		Iterator* index_iter = rep_->index_block->NewIterator(rep_->options.comparator);
-		index_iter->Seek(key);
-		if (index_iter->Valid())
-		{
-			FilterBlockReader* filter = rep_->filter;
-			bool skip_data_block = false;
-			Slice handle_value = index_iter->value();
+		if (auto result = ProbeBlock(key, arg, handle_result, handle))
+			return std::move(*result);
 
-			s = handle.DecodeFrom(handle_value);
-			if (s.ok())
-			{
-				// Use filter block to fast-reject blocks that cannot contain the key.
-				if (filter != nullptr && !filter->KeyMayMatch(handle.offset(), key))
-				{
-					skip_data_block = true;
-				}
-			}
-
-			if (s.ok() && !skip_data_block)
-			{
-				Iterator* block_iter = BlockReaderByHandle(this, options, handle);
-				block_iter->Seek(key);
-				if (block_iter->Valid())
-				{
-					s = handle_result(arg, block_iter->key(), block_iter->value());
-				}
-				else
-				{
-					s = block_iter->status();
-				}
-				delete block_iter;
-			}
-		}
-		if (s.ok())
-		{
-			s = index_iter->status();
-		}
-		delete index_iter;
-		return s;
+		BlockContents contents;
+		Status status = ReadBlock(rep_->file, options, handle, &contents);
+		if (!status.ok())
+			return status;
+		return SeekLoadedBlock(contents, handle, options.fill_cache, key, arg, handle_result);
 	}
 
 	void Table::InternalGetAsyncCallback(AsyncRuntime& runtime, RandomAccessFile& file, ReadOptions options, std::string key, void* arg,
 	    HandleResult handle_result, AsyncGetCallback completion)
 	{
-		Status s;
 		BlockHandle handle;
-		Slice key_slice(key);
-		Slice handle_value;
-		bool index_entry_found = false;
-		s = rep_->index_block->Seek(rep_->options.comparator, key_slice, &handle_value, &SaveSeekValue, &index_entry_found);
-		if (!s.ok() || !index_entry_found)
+		if (auto result = ProbeBlock(key, arg, handle_result, handle))
 		{
-			completion(s);
-			return;
-		}
-
-		FilterBlockReader* filter = rep_->filter;
-		bool skip_data_block = false;
-
-		s = handle.DecodeFrom(handle_value);
-		if (s.ok() && filter != nullptr && !filter->KeyMayMatch(handle.offset(), key_slice))
-		{
-			skip_data_block = true;
-		}
-		if (!s.ok() || skip_data_block)
-		{
-			completion(s);
-			return;
-		}
-
-		Cache* block_cache = rep_->options.block_cache;
-		Block* block = nullptr;
-		Cache::Handle* cache_handle = nullptr;
-		char cache_key_buffer[16];
-		Slice cache_key;
-
-		if (block_cache != nullptr)
-		{
-			EncodeFixed64(cache_key_buffer, rep_->cache_id);
-			EncodeFixed64(cache_key_buffer + 8, handle.offset());
-			cache_key = Slice(cache_key_buffer, sizeof(cache_key_buffer));
-			cache_handle = block_cache->Lookup(cache_key);
-			if (cache_handle != nullptr)
-			{
-				block = reinterpret_cast<Block*>(block_cache->Value(cache_handle));
-			}
-		}
-
-		auto finish_with_block = [this, block_cache, arg, handle_result, completion = std::move(completion), key = std::move(key)](
-		                             Block* data_block, Cache::Handle* data_cache_handle, Status block_status) mutable {
-			Status result = block_status;
-			if (result.ok())
-			{
-				bool block_entry_found = false;
-				result = data_block->Seek(rep_->options.comparator, Slice(key), arg, handle_result, &block_entry_found);
-			}
-			if (data_cache_handle != nullptr)
-			{
-				block_cache->Release(data_cache_handle);
-			}
-			else
-			{
-				delete data_block;
-			}
-			completion(result);
-		};
-
-		if (block != nullptr)
-		{
-			finish_with_block(block, cache_handle, Status::OK());
+			completion(std::move(*result));
 			return;
 		}
 
 		ReadBlockAsyncCallback(runtime, file, options, handle,
-		    [block_cache, cache_key_string = cache_key.ToString(), options, finish_with_block = std::move(finish_with_block)](
-		        Result<BlockContents> contents) mutable {
-			    if (!contents.has_value())
+		    [this, handle, fill_cache = options.fill_cache, key = std::move(key), arg, handle_result,
+		        completion = std::move(completion)](Result<BlockContents> contents) mutable {
+			    if (!contents)
 			    {
-				    finish_with_block(nullptr, nullptr, contents.error());
+				    completion(std::move(contents.error()));
 				    return;
 			    }
-
-			    Block* loaded_block = new Block(contents.value());
-			    Cache::Handle* loaded_handle = nullptr;
-			    if (block_cache != nullptr && contents.value().cachable && options.fill_cache)
-			    {
-				    loaded_handle = block_cache->Insert(Slice(cache_key_string), loaded_block, loaded_block->size(), &DeleteCachedBlock);
-			    }
-			    finish_with_block(loaded_block, loaded_handle, Status::OK());
+			    completion(SeekLoadedBlock(*contents, handle, fill_cache, key, arg, handle_result));
 		    });
 	}
 

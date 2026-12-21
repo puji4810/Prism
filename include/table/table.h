@@ -12,6 +12,7 @@
 #include "status.h"
 #include "iterator.h"
 #include <functional>
+#include <optional>
 #include <cstdint>
 #include <string>
 
@@ -87,6 +88,10 @@ namespace prism
 		// that key is not present.
 		using HandleResult = Status (*)(void*, const Slice& k, const Slice& v);
 		using AsyncGetCallback = std::move_only_function<void(Status)>;
+		// Only a disengaged result requires a physical block read.
+		std::optional<Status> ProbeBlock(const Slice& key, void* arg, HandleResult handle_result, BlockHandle& handle);
+		Status SeekLoadedBlock(const BlockContents& contents, const BlockHandle& handle, bool fill_cache,
+		    const Slice& key, void* arg, HandleResult handle_result);
 		Status InternalGet(const ReadOptions& options, const Slice& key, void* arg, HandleResult handle_result);
 		void InternalGetAsyncCallback(AsyncRuntime& runtime,
 		    RandomAccessFile& file,

@@ -163,6 +163,48 @@ namespace prism
 			return s;
 		}
 
+		// L0 files may overlap. Each higher level has at most one candidate.
+		struct TableCursor
+		{
+			int level = 0;
+			std::size_t file_index = 0;
+
+			const FileMetaData* Next(const Version& version, const InternalKeyComparator& cmp, const Slice& internal_key)
+			{
+				const Slice user_key = ExtractUserKey(internal_key);
+				auto in_range = [&](const FileMetaData* file) {
+					const Slice lo = file->smallest.user_key();
+					const Slice hi = file->largest.user_key();
+					if (cmp.IsBytewise())
+						return user_key.compare(lo) >= 0 && user_key.compare(hi) <= 0;
+					const auto* user_cmp = cmp.user_comparator();
+					return user_cmp->Compare(user_key, lo) >= 0 && user_cmp->Compare(user_key, hi) <= 0;
+				};
+
+				if (level == 0)
+				{
+					const auto& files = version.files(0);
+					while (file_index < files.size())
+					{
+						const auto* file = files[file_index++];
+						if (in_range(file))
+							return file;
+					}
+					++level;
+				}
+				while (level < kNumLevels)
+				{
+					const auto& files = version.files(level++);
+					if (files.empty())
+						continue;
+					const auto index = static_cast<std::size_t>(FindFile(cmp, files, internal_key));
+					if (index < files.size() && in_range(files[index]))
+						return files[index];
+				}
+				return nullptr;
+			}
+		};
+
 		struct TableGetState
 		{
 			const Comparator* user_comparator;
@@ -2153,300 +2195,136 @@ namespace prism
 
 	Status DBImpl::Put(const WriteOptions& write_options, const Slice& key, const Slice& value)
 	{
-		WriteBatch batch;
-		batch.Put(key, value);
-		return Write(write_options, std::move(batch));
+		return Write(write_options, WriteBatchInternal::SinglePut(key, value));
 	}
 
 	Status DBImpl::Delete(const WriteOptions& write_options, const Slice& key)
 	{
-		WriteBatch batch;
-		batch.Delete(key);
-		return Write(write_options, std::move(batch));
+		return Write(write_options, WriteBatchInternal::SingleDelete(key));
 	}
+
+	// The synchronous and asynchronous drivers share the same snapshot, lookup
+	// encoding and table order. Only the async driver retains state across I/O.
+	struct DBImpl::PointRead
+	{
+		PointReadGuard guard;
+		std::optional<LookupKey> lookup;
+		TableCursor cursor;
+		const FileMetaData* first = nullptr;
+
+		// A disengaged result means "continue at first". A tombstone is a
+		// terminal NotFound, even if an older table contains the requested key.
+		std::optional<Result<std::string>> Probe(DBImpl& db, const ReadOptions& options, const Slice& key)
+		{
+			guard = db.AcquirePointRead();
+			auto* view = guard.view;
+			if (view == nullptr)
+			{
+				return std::unexpected(Status::Corruption("database not initialized"));
+			}
+			auto snapshot = db.ResolveSnapshotSequence(options.snapshot_handle);
+			if (!snapshot)
+			{
+				return std::unexpected(std::move(snapshot.error()));
+			}
+
+			lookup.emplace(key, *snapshot);
+			std::string value;
+			Status status;
+			for (auto* mem : { view->mem, view->imm })
+			{
+				if (mem == nullptr)
+					continue;
+				const bool found = mem->Get(*lookup, &value, &status);
+				if (!status.ok())
+					return std::unexpected(std::move(status));
+				if (found)
+					return value;
+			}
+
+			first = cursor.Next(*view->current, db.internal_comparator_, lookup->internal_key());
+			if (first == nullptr)
+				return std::unexpected(Status::NotFound(Slice()));
+			return std::nullopt;
+		}
+	};
 
 	Result<std::string> DBImpl::Get(const ReadOptions& read_options, const Slice& key)
 	{
-		// Phase 1: acquire the published view through a sharded read epoch.
-		auto read_guard = AcquirePointRead();
-		SuperVersion* sv = read_guard.view;
-		if (sv == nullptr)
-		{
-			return std::unexpected(Status::Corruption("database not initialized"));
-		}
+		PointRead read;
+		if (auto result = read.Probe(*this, read_options, key))
+			return std::move(*result);
 
-		auto snapshot_result = ResolveSnapshotSequence(read_options.snapshot_handle);
-		if (!snapshot_result.has_value())
-		{
-			return std::unexpected(snapshot_result.error());
-		}
-		SequenceNumber snapshot = snapshot_result.value();
-
-		MemTable* mem = sv->mem;
-		MemTable* imm = sv->imm;
-		Version* current = sv->current;
-
-		// Phase 2: Look up key without holding the lock.
+		const Slice internal_key = read.lookup->internal_key();
 		std::string value;
-		LookupKey lkey(key, snapshot);
-		Status s;
-		bool done = false;
-
-		if (mem->Get(lkey, &value, &s))
+		TableGetState state{ internal_comparator_.user_comparator(), key, &value };
+		for (auto* file = read.first; file; file = read.cursor.Next(*read.guard.view->current, internal_comparator_, internal_key))
 		{
-			done = true;
-		}
-		else if (imm != nullptr && imm->Get(lkey, &value, &s))
-		{
-			done = true;
-		}
-		else
-		{
-			Slice internal_key = lkey.internal_key();
-			TableGetState state{ internal_comparator_.user_comparator(), key, &value };
-			const bool use_bytewise_key_compare = internal_comparator_.IsBytewise();
-			const Comparator* ucmp = internal_comparator_.user_comparator();
-
-			// Helper lambda: check if key is in file's [smallest, largest] range
-			auto KeyInFileRange = [&](const FileMetaData* file) -> bool {
-				const Slice smallest_user_key = file->smallest.user_key();
-				const Slice largest_user_key = file->largest.user_key();
-				if (use_bytewise_key_compare)
-				{
-					return (key.compare(smallest_user_key) >= 0 && key.compare(largest_user_key) <= 0);
-				}
-				return (ucmp->Compare(key, smallest_user_key) >= 0 && ucmp->Compare(key, largest_user_key) <= 0);
-			};
-
-			// Helper lambda: search a single level for the key
-			auto SearchLevel = [&](int level, const std::vector<FileMetaData*>& files) -> bool {
-				if (level == 0)
-				{
-					// Level 0: files may overlap, scan all but check range first
-					for (const FileMetaData* file : files)
-					{
-						if (!KeyInFileRange(file))
-							continue;
-						s = table_cache_->Get(read_options, file->number, file->file_size, internal_key, &state, &SaveValue);
-						if (!s.ok())
-							return true; // Error, stop searching
-						if (state.value_found)
-							return true; // Found value
-					}
-				}
-				else
-				{
-					// Level 1+: files are sorted and non-overlapping, use binary search
-					if (files.empty())
-						return false;
-
-					// Find the candidate file using binary search
-					int index = FindFile(internal_comparator_, files, internal_key);
-					if (index < static_cast<int>(files.size()))
-					{
-						const FileMetaData* file = files[index];
-						// Verify key is actually in this file's range
-						if (KeyInFileRange(file))
-						{
-							s = table_cache_->Get(read_options, file->number, file->file_size, internal_key, &state, &SaveValue);
-							if (!s.ok())
-								return true; // Error
-							if (state.value_found)
-								return true; // Found value
-						}
-					}
-				}
-				return false;
-			};
-
-			for (int level = 0; level < kNumLevels; ++level)
-			{
-				const auto& files = current->files(level);
-				if (SearchLevel(level, files))
-				{
-					done = true;
-					break;
-				}
-			}
-		}
-
-		if (!s.ok())
-		{
-			return std::unexpected(s);
-		}
-		if (done)
-		{
-			if (s.ok())
-			{
+			Status status = table_cache_->Get(read_options, file->number, file->file_size, internal_key, &state, &SaveValue);
+			if (!status.ok())
+				return std::unexpected(std::move(status));
+			if (state.value_found)
 				return value;
-			}
-			return std::unexpected(s);
 		}
 		return std::unexpected(Status::NotFound(Slice()));
 	}
 
 	void DBImpl::GetAsyncCallback(
-	    AsyncRuntime& runtime, ReadOptions read_options, std::string key, std::move_only_function<void(Result<std::string>)> completion)
+	    AsyncRuntime& runtime, ReadOptions read_options, const Slice& key, std::move_only_function<void(Result<std::string>)> completion)
 	{
-		auto read_guard = AcquirePointRead();
-		SuperVersion* sv = read_guard.view;
-		if (sv == nullptr)
+		PointRead read;
+		if (auto result = read.Probe(*this, read_options, key))
 		{
-			completion(std::unexpected(Status::Corruption("database not initialized")));
-			return;
-		}
-
-		auto snapshot_result = ResolveSnapshotSequence(read_options.snapshot_handle);
-		if (!snapshot_result.has_value())
-		{
-			completion(std::unexpected(snapshot_result.error()));
-			return;
-		}
-
-		const SequenceNumber snapshot = snapshot_result.value();
-		LookupKey lkey(Slice(key), snapshot);
-		std::string value;
-		Status s;
-		if (sv->mem->Get(lkey, &value, &s))
-		{
-			if (s.ok())
-			{
-				completion(std::move(value));
-			}
-			else
-			{
-				completion(std::unexpected(s));
-			}
-			return;
-		}
-		if (sv->imm != nullptr && sv->imm->Get(lkey, &value, &s))
-		{
-			if (s.ok())
-			{
-				completion(std::move(value));
-			}
-			else
-			{
-				completion(std::unexpected(s));
-			}
+			// Completion may release the last DB handle, even on an inline hit.
+			read.guard = {};
+			completion(std::move(*result));
 			return;
 		}
 
 		struct SearchState
 		{
-			DBImpl* db = nullptr;
-			AsyncRuntime* runtime = nullptr;
-			SuperVersion* sv = nullptr;
+			PointReadGuard guard;
+			AsyncRuntime& runtime;
 			ReadOptions options;
-			std::string user_key;
+			TableCursor cursor;
 			std::string internal_key;
-			std::string value;
-			TableGetState table_state;
-			int level = 0;
-			std::size_t file_index = 0;
 			std::move_only_function<void(Result<std::string>)> completion;
-			PointReadGuard read_guard;
+			std::string value;
+			TableGetState table_state{ guard.db->internal_comparator_.user_comparator(), ExtractUserKey(internal_key), &value };
 
-			bool KeyInFileRange(const FileMetaData* file) const
+			static void ReadTable(std::unique_ptr<SearchState> self, const FileMetaData* file)
 			{
-				const Slice user_key_slice(user_key);
-				const Slice smallest_user_key = file->smallest.user_key();
-				const Slice largest_user_key = file->largest.user_key();
-				if (db->internal_comparator_.IsBytewise())
-				{
-					return user_key_slice.compare(smallest_user_key) >= 0 && user_key_slice.compare(largest_user_key) <= 0;
-				}
-				const Comparator* ucmp = db->internal_comparator_.user_comparator();
-				return ucmp->Compare(user_key_slice, smallest_user_key) >= 0 && ucmp->Compare(user_key_slice, largest_user_key) <= 0;
-			}
-
-			static void Complete(std::unique_ptr<SearchState> self, Result<std::string> result)
-			{
-				auto done = std::move(self->completion);
-				// The completion may resume a coroutine that releases the last AsyncDB
-				// operation reference and destroys DBImpl. Drop the point-read guard and
-				// all DB-owned search state before publishing the result.
-				self.reset();
-				done(std::move(result));
-			}
-
-			void StartTableRead(const FileMetaData* file, std::unique_ptr<SearchState> self)
-			{
-				db->table_cache_->GetAsyncCallback(*runtime, options, file->number, file->file_size, internal_key, &table_state, &SaveValue,
-				    [self = std::move(self)](Status table_status) mutable {
-					    if (!table_status.ok())
+				auto* state = self.get();
+				state->guard.db->table_cache_->GetAsyncCallback(state->runtime, state->options, file->number, file->file_size,
+				    state->internal_key, &state->table_state, &SaveValue, [self = std::move(self)](Status status) mutable {
+					    if (status.ok() && !self->table_state.value_found)
 					    {
-						    Complete(std::move(self), std::unexpected(table_status));
-						    return;
+						    const auto* next = self->cursor.Next(
+						        *self->guard.view->current, self->guard.db->internal_comparator_, self->internal_key);
+						    if (next != nullptr)
+						    {
+							    ReadTable(std::move(self), next);
+							    return;
+						    }
+						    status = Status::NotFound(Slice());
 					    }
-					    if (self->table_state.value_found)
-					    {
-						    Result<std::string> result(std::move(self->value));
-						    Complete(std::move(self), std::move(result));
-						    return;
-					    }
-					    self->Continue(std::move(self));
+
+					    auto done = std::move(self->completion);
+					    auto value = std::move(self->value);
+					    self.reset();
+					    if (status.ok())
+						    done(std::move(value));
+					    else
+						    done(std::unexpected(std::move(status)));
 				    });
-			}
-
-			void Continue(std::unique_ptr<SearchState> self)
-			{
-				while (level < kNumLevels)
-				{
-					const auto& files = sv->current->files(level);
-					if (level == 0)
-					{
-						while (file_index < files.size())
-						{
-							const FileMetaData* file = files[file_index++];
-							if (!KeyInFileRange(file))
-							{
-								continue;
-							}
-							StartTableRead(file, std::move(self));
-							return;
-						}
-						++level;
-						file_index = 0;
-						continue;
-					}
-
-					if (!files.empty())
-					{
-						const int index = FindFile(db->internal_comparator_, files, Slice(internal_key));
-						if (index < static_cast<int>(files.size()))
-						{
-							const FileMetaData* file = files[static_cast<std::size_t>(index)];
-							if (KeyInFileRange(file))
-							{
-								++level;
-								file_index = 0;
-								StartTableRead(file, std::move(self));
-								return;
-							}
-						}
-					}
-					++level;
-					file_index = 0;
-				}
-				Complete(std::move(self), std::unexpected(Status::NotFound(Slice())));
 			}
 		};
 
-		auto state = std::make_unique<SearchState>();
-		state->db = this;
-		state->runtime = &runtime;
-		state->sv = sv;
-		state->options = std::move(read_options);
-		state->user_key = std::move(key);
-		state->internal_key = lkey.internal_key().ToString();
-		state->table_state.user_comparator = internal_comparator_.user_comparator();
-		state->table_state.user_key = Slice(state->user_key);
-		state->table_state.value = &state->value;
-		state->completion = std::move(completion);
-		state->read_guard = std::move(read_guard);
-		SearchState* state_ptr = state.get();
-		state_ptr->Continue(std::move(state));
+		// LookupKey may point into its own stack buffer. Copy its encoding once
+		// and keep the original view pinned until the final table completes.
+		auto state = std::make_unique<SearchState>(std::move(read.guard), runtime, std::move(read_options), read.cursor,
+		    read.lookup->internal_key().ToString(), std::move(completion));
+		SearchState::ReadTable(std::move(state), read.first);
 	}
 
 	Status DBImpl::Write(const WriteOptions& write_options, WriteBatch batch)

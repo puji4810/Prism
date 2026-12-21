@@ -129,13 +129,9 @@ namespace prism
 		Cache::Handle* handle = LookupTable(file_number);
 		if (handle == nullptr)
 		{
-			// A cold open issues synchronous file open/metadata I/O. It may run
-			// inline on the blocking-tolerant lanes, but never on a CPU worker:
-			// hop to the blocking-I/O lane and resume the read on the CPU
-			// executor so per-table continuations stay on their own lane.
-			const bool on_blocking_lane
-			    = runtime.DbReadExecutor().IsCurrentWorker() || runtime.BlockingIoExecutor().IsCurrentWorker();
-			if (!on_blocking_lane)
+			// Opening a table reads its metadata synchronously. Only blocking
+			// I/O workers may do that inline, including on later L0 candidates.
+			if (!runtime.BlockingIoExecutor().IsCurrentWorker())
 			{
 				runtime.BlockingIoExecutor().Submit(
 				    [this, &runtime, file_number, file_size, options = std::move(options), key = std::move(key), arg,

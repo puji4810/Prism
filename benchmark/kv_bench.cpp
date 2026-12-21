@@ -306,7 +306,6 @@ namespace prism::bench
 		const std::string dir = cfg.db_dir.empty() ? MakeTempDir("bench_async") : cfg.db_dir;
 		CpuThreadPool scheduler(static_cast<std::size_t>(cfg.workers));
 		AsyncRuntimeOptions opts;
-		opts.db_read_threads = static_cast<std::size_t>(cfg.workers);
 		opts.blocking_io_threads = static_cast<std::size_t>(cfg.workers);
 		AsyncRuntime runtime(scheduler, opts);
 		Options options;

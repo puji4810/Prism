@@ -6,6 +6,7 @@
 
 #include <filesystem>
 #include <functional>
+#include <thread>
 #include <gtest/gtest.h>
 
 #include "coro_task.h"
@@ -160,6 +161,7 @@ TEST_F(AsyncDBTest, BasicPutGet)
 		EXPECT_TRUE(s.ok()) << s.ToString();
 
 		auto r = co_await adb.GetAsync(ReadOptions(), "k");
+		EXPECT_FALSE(runtime.IsCurrentWorker());
 		if (!r.has_value())
 		{
 			ADD_FAILURE() << "Get failed";
@@ -177,45 +179,42 @@ TEST_F(AsyncDBTest, BasicPutGet)
 	task.SyncWait();
 }
 
-TEST_F(AsyncDBTest, GetAsyncResumesInlineOnCompletingReadWorker)
+TEST_F(AsyncDBTest, PointReadsFinishInlineAndUseTheSnapshotAtAwait)
 {
-	bool resumed_on_read_worker = false;
-	std::optional<Task<void>> task;
-	{
-		CpuThreadPool scheduler(2);
-		AsyncRuntime runtime(scheduler);
-		Options options;
-		options.create_if_missing = true;
+	CpuThreadPool scheduler(2);
+	AsyncRuntime runtime(scheduler);
+	Options options;
+	options.create_if_missing = true;
+	auto open = [](AsyncRuntime& runtime, Options options) -> Task<Result<AsyncDB>> {
+		co_return co_await AsyncDB::OpenAsync(runtime, options, "test_async_db");
+	}(runtime, options);
+	auto opened = open.SyncWait();
+	ASSERT_TRUE(opened.has_value());
+	auto& db = *opened;
+	auto& sync = CompactionStateAccess::GetDatabase(db);
+	const std::string key(256, 'k'); // Exercise the non-inline LookupKey buffer.
+	ASSERT_TRUE(sync.Put(key, "before").ok());
+	ReadOptions snapshot;
+	snapshot.snapshot_handle = db.CaptureSnapshot();
+	auto latest = db.GetAsync({}, key);
+	ASSERT_TRUE(sync.Delete(key).ok());
 
-		task.emplace([](AsyncRuntime& runtime, Options options, bool* resumed_on_read_worker) -> Task<void> {
-			auto db_result = co_await AsyncDB::OpenAsync(runtime, options, "test_async_db");
-			if (!db_result.has_value())
-			{
-				ADD_FAILURE() << "Open failed: " << db_result.error().ToString();
-				co_return;
-			}
-			auto db = std::move(db_result.value());
-			Status put = co_await db.PutAsync(WriteOptions(), "fast-key", "fast-value");
-			if (!put.ok())
-			{
-				ADD_FAILURE() << "Put failed: " << put.ToString();
-				co_return;
-			}
-
-			auto get = co_await db.GetAsync(ReadOptions(), "fast-key");
-			if (!get.has_value())
-			{
-				ADD_FAILURE() << "Get failed: " << get.error().ToString();
-				co_return;
-			}
-			EXPECT_EQ(get.value(), "fast-value");
-			*resumed_on_read_worker = runtime.DbReadExecutor().IsCurrentWorker();
-		}(runtime, options, &resumed_on_read_worker));
-
-		task->SyncWait();
-	}
-	task.reset();
-	EXPECT_TRUE(resumed_on_read_worker);
+	auto read = [](AsyncGetOp op) -> Task<Result<std::string>> {
+		const auto caller = std::this_thread::get_id();
+		auto result = co_await std::move(op);
+		EXPECT_EQ(std::this_thread::get_id(), caller);
+		co_return result;
+	};
+	auto deleted = read(std::move(latest)).SyncWait();
+	ASSERT_FALSE(deleted.has_value());
+	EXPECT_TRUE(deleted.error().IsNotFound());
+	auto old = read(db.GetAsync(snapshot, key)).SyncWait();
+	ASSERT_TRUE(old.has_value());
+	EXPECT_EQ(*old, "before");
+	EXPECT_EQ(*old, sync.Get(snapshot, key).value());
+	auto missing = read(db.GetAsync({}, "missing")).SyncWait();
+	ASSERT_FALSE(missing.has_value());
+	EXPECT_TRUE(missing.error().IsNotFound());
 }
 
 TEST_F(AsyncDBTest, GetAsyncReadsFlushedSstBlockMiss)
@@ -320,7 +319,7 @@ TEST_F(AsyncDBTest, GetAsyncResumesAfterAsynchronousSstRead)
 			}
 			EXPECT_EQ(get.value(), payload);
 			EXPECT_TRUE(scheduler.CaptureContext().IsValid());
-			EXPECT_FALSE(runtime.DbReadExecutor().IsCurrentWorker());
+			EXPECT_FALSE(runtime.IsCurrentWorker());
 			co_return;
 		}(runtime, scheduler, options));
 		task->SyncWait();
@@ -376,7 +375,7 @@ TEST_F(AsyncDBTest, SecondColdTableAfterAsyncReadOpensOnBlockingIo)
 		cold_open_started.release();
 		release_cold_open.acquire();
 	};
-	runtime.DbReadExecutor().Submit([&] {
+	runtime.CpuExecutor().Submit([&] {
 		db->GetAsyncCallback(runtime, ReadOptions(), "m", [&](Result<std::string> value) {
 			result = std::move(value);
 			done.release();
@@ -391,6 +390,38 @@ TEST_F(AsyncDBTest, SecondColdTableAfterAsyncReadOpensOnBlockingIo)
 	ASSERT_TRUE(completed);
 	ASSERT_TRUE(result->has_value()) << result->error().ToString();
 	EXPECT_EQ(result->value(), "found-in-older-table");
+
+	// Both blocks are now cached. Replay the same overlapping L0 search
+	// inline and check the synchronous driver selects the same record.
+	env.before_open = {};
+	const auto caller = std::this_thread::get_id();
+	std::atomic<bool> inline_hit{ false };
+	db->GetAsyncCallback(runtime, ReadOptions(), "m", [&](Result<std::string> cached) {
+		inline_hit.store(caller == std::this_thread::get_id());
+		EXPECT_TRUE(cached && *cached == "found-in-older-table");
+		done.release();
+	});
+	EXPECT_TRUE(inline_hit.load());
+	ASSERT_TRUE(done.try_acquire_for(5s));
+	EXPECT_EQ(db->Get("m").value(), "found-in-older-table");
+
+	// A newer tombstone must shadow the cached value for both drivers.
+	auto snapshot = db->CaptureSnapshot();
+	ASSERT_TRUE(db->Delete("m").ok());
+	EXPECT_TRUE(db->Get("m").error().IsNotFound());
+	db->GetAsyncCallback(runtime, {}, "m", [&](Result<std::string> deleted) {
+		EXPECT_TRUE(!deleted && deleted.error().IsNotFound());
+		done.release();
+	});
+	ASSERT_TRUE(done.try_acquire_for(5s));
+	ReadOptions historical;
+	historical.snapshot_handle = snapshot;
+	db->GetAsyncCallback(runtime, historical, "m", [&](Result<std::string> old) {
+		EXPECT_TRUE(old && *old == "found-in-older-table");
+		done.release();
+	});
+	ASSERT_TRUE(done.try_acquire_for(5s));
+	EXPECT_EQ(db->Get(historical, "m").value(), "found-in-older-table");
 }
 
 TEST_F(AsyncDBTest, OpenAsyncFailure)

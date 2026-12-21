@@ -6,6 +6,7 @@
 #include "async_runtime.h"
 #include "runtime_metrics.h"
 #include "status.h"
+#include "write_batch_internal.h"
 
 #include <array>
 #include <atomic>
@@ -94,124 +95,80 @@ namespace prism
 		Database db_;
 	};
 
-	struct AsyncGetOp::State
-	{
-		static constexpr int kSuspending = 0;
-		static constexpr int kCompleted = 1;
-		static constexpr int kSuspended = 2;
-
-		AsyncDB::SharedState* owner = nullptr;
-		ReadOptions options;
-		std::string key;
-		std::optional<Result<std::string>> result;
-		std::exception_ptr exception;
-		std::coroutine_handle<> continuation;
-		std::atomic<int> status{ kSuspending };
-		std::size_t owner_ref_shard = 0;
-
-		State(AsyncDB::SharedState* owner_arg, ReadOptions options_arg, std::string key_arg)
-		    : owner(owner_arg)
-		    , options(std::move(options_arg))
-		    , key(std::move(key_arg))
-		{
-			owner_ref_shard = owner->RefOperation();
-		}
-
-		~State()
-		{
-			if (owner != nullptr)
-			{
-				owner->UnrefOperation(owner_ref_shard);
-			}
-		}
-
-		void Finish()
-		{
-			auto expected = kSuspending;
-			if (status.compare_exchange_strong(expected, kCompleted, std::memory_order_acq_rel, std::memory_order_acquire))
-			{
-				return;
-			}
-			continuation.resume();
-		}
-
-		bool TrySuspend()
-		{
-			auto expected = kSuspending;
-			return status.compare_exchange_strong(expected, kSuspended, std::memory_order_acq_rel, std::memory_order_acquire);
-		}
-
-		void Run(const std::shared_ptr<State>& self)
-		{
-			try
-			{
-				auto runtime = owner->runtime_;
-				auto* impl = owner->db_.impl_.get();
-				impl->GetAsyncCallback(*runtime, std::move(options), std::move(key), [self](Result<std::string> get_result) mutable {
-#ifdef PRISM_RUNTIME_METRICS
-					auto db_elapsed_us = static_cast<uint64_t>(
-					    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - self->db_start).count());
-					auto& rm = RuntimeMetrics::Instance();
-					rm.get_async_db_op_total_us.fetch_add(db_elapsed_us, std::memory_order_relaxed);
-					rm.get_async_db_op_count.fetch_add(1, std::memory_order_relaxed);
-#endif
-					self->result = std::move(get_result);
-					self->Finish();
-				});
-			}
-			catch (...)
-			{
-				exception = std::current_exception();
-				Finish();
-			}
-		}
-
-		void Start(const std::shared_ptr<State>& self)
-		{
-			auto& executor = owner->runtime_->DbReadExecutor();
-			if (executor.TryRunInline([this, &self] { Run(self); }))
-			{
-				return;
-			}
-			executor.Submit([self] { self->Run(self); });
-		}
-#ifdef PRISM_RUNTIME_METRICS
-		std::chrono::steady_clock::time_point db_start;
-#endif
-	};
-
-	AsyncGetOp::AsyncGetOp(std::shared_ptr<State> state)
-	    : state_(std::move(state))
+	AsyncGetOp::AsyncGetOp(AsyncDB::SharedState* owner, ReadOptions options, std::string key)
+	    : owner_(owner, ReleaseRead{ owner->RefOperation() })
+	    , options_(std::move(options))
+	    , key_(std::move(key))
 	{
 	}
 
-	AsyncGetOp::~AsyncGetOp() = default;
-	AsyncGetOp::AsyncGetOp(AsyncGetOp&&) noexcept = default;
-	AsyncGetOp& AsyncGetOp::operator=(AsyncGetOp&&) noexcept = default;
-	AsyncGetOp::Awaiter::~Awaiter() = default;
+	void AsyncGetOp::ReleaseRead::operator()(AsyncDB::SharedState* owner) const noexcept { owner->UnrefOperation(shard); }
 
-	bool AsyncGetOp::Awaiter::await_ready() const noexcept { return state->status.load(std::memory_order_acquire) == State::kCompleted; }
+	AsyncGetOp::Awaiter AsyncGetOp::operator co_await() && noexcept { return Awaiter(std::move(*this)); }
 
-	bool AsyncGetOp::Awaiter::await_suspend(std::coroutine_handle<> handle) const
+	AsyncGetOp::Awaiter::Awaiter(AsyncGetOp&& request) noexcept
+	    : request_(std::move(request))
 	{
-		state->continuation = handle;
+	}
+
+	bool AsyncGetOp::Awaiter::await_suspend(std::coroutine_handle<> handle)
+	{
+		continuation_ = handle;
 #ifdef PRISM_RUNTIME_METRICS
-		state->db_start = std::chrono::steady_clock::now();
+		start_ = std::chrono::steady_clock::now();
 #endif
-		state->Start(state);
-		return state->TrySuspend();
-	}
-
-	Result<std::string> AsyncGetOp::Awaiter::await_resume() const
-	{
-		if (state->exception)
+		auto& runtime = *request_.owner_->runtime_;
+		if (runtime.IsCurrentWorker())
 		{
-			std::rethrow_exception(state->exception);
+			// A client continuing from a write or open must leave the dedicated
+			// worker even if the CPU worker completes before Submit returns.
+			phase_.store(Phase::kSuspended, std::memory_order_release);
+			runtime.CpuExecutor().Submit([this] { Run(); });
+			return true;
 		}
-		return std::move(*state->result);
+
+		Run();
+		auto expected = Phase::kStarting;
+		return phase_.compare_exchange_strong(expected, Phase::kSuspended, std::memory_order_acq_rel);
 	}
 
-	AsyncGetOp::Awaiter AsyncGetOp::operator co_await() && noexcept { return Awaiter{ std::move(state_) }; }
+	void AsyncGetOp::Awaiter::Run()
+	{
+		try
+		{
+			auto& owner = *request_.owner_;
+			owner.db_.impl_->GetAsyncCallback(*owner.runtime_, std::move(request_.options_), request_.key_,
+			    [this](Result<std::string> result) {
+				    result_.emplace(std::move(result));
+				    Finish();
+			    });
+		}
+		catch (...)
+		{
+			exception_ = std::current_exception();
+			Finish();
+		}
+	}
+
+	void AsyncGetOp::Awaiter::Finish()
+	{
+#ifdef PRISM_RUNTIME_METRICS
+		const auto elapsed = std::chrono::steady_clock::now() - start_;
+		auto& metrics = RuntimeMetrics::Instance();
+		metrics.get_async_db_op_total_us.fetch_add(
+		    std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count(), std::memory_order_relaxed);
+		metrics.get_async_db_op_count.fetch_add(1, std::memory_order_relaxed);
+#endif
+		if (phase_.exchange(Phase::kCompleted, std::memory_order_acq_rel) == Phase::kSuspended)
+			continuation_.resume();
+	}
+
+	Result<std::string> AsyncGetOp::Awaiter::await_resume()
+	{
+		if (exception_)
+			std::rethrow_exception(exception_);
+		return std::move(*result_);
+	}
 
 	AsyncDB::AsyncDB(SharedState* state)
 	    : state_(state)
@@ -258,43 +215,17 @@ namespace prism
 
 	AsyncWriteOp AsyncDB::PutAsync(const WriteOptions& options, std::string key, std::string value)
 	{
-		SharedState* raw_state = state_;
-		raw_state->Ref();
-		try
-		{
-			WriteBatch batch;
-			batch.Put(Slice(key), Slice(value));
-			return raw_state->db_.impl_->WriteAsync(
-			    options, std::move(batch), raw_state, [](void* state) { static_cast<SharedState*>(state)->Unref(); });
-		}
-		catch (...)
-		{
-			raw_state->Unref();
-			throw;
-		}
+		return WriteAsync(options, WriteBatchInternal::SinglePut(key, value));
 	}
 
 	AsyncGetOp AsyncDB::GetAsync(ReadOptions options, std::string key)
 	{
-		return AsyncGetOp(std::make_shared<AsyncGetOp::State>(state_, std::move(options), std::move(key)));
+		return AsyncGetOp(state_, std::move(options), std::move(key));
 	}
 
 	AsyncWriteOp AsyncDB::DeleteAsync(const WriteOptions& options, std::string key)
 	{
-		SharedState* raw_state = state_;
-		raw_state->Ref();
-		try
-		{
-			WriteBatch batch;
-			batch.Delete(Slice(key));
-			return raw_state->db_.impl_->WriteAsync(
-			    options, std::move(batch), raw_state, [](void* state) { static_cast<SharedState*>(state)->Unref(); });
-		}
-		catch (...)
-		{
-			raw_state->Unref();
-			throw;
-		}
+		return WriteAsync(options, WriteBatchInternal::SingleDelete(key));
 	}
 
 	AsyncWriteOp AsyncDB::WriteAsync(const WriteOptions& options, WriteBatch batch)
@@ -313,7 +244,7 @@ namespace prism
 		}
 	}
 
-	Snapshot AsyncDB::CaptureSnapshot() { return state_->db_.CaptureSnapshot(); }
+	Snapshot AsyncDB::CaptureSnapshot() { return state_->db_.impl_->CaptureSnapshot(); }
 
 	Database& CompactionStateAccess::GetDatabase(AsyncDB& db) { return db.state_->db_; }
 }

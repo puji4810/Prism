@@ -24,13 +24,6 @@ namespace prism
 			auto& metrics = RuntimeMetrics::Instance();
 			switch (role)
 			{
-			case BlockingExecutorRole::kDbRead:
-				metrics.db_read_jobs_submitted.fetch_add(1, std::memory_order_relaxed);
-				if (current_depth > metrics.db_read_peak_queue_depth.load(std::memory_order_relaxed))
-				{
-					metrics.db_read_peak_queue_depth.store(current_depth, std::memory_order_relaxed);
-				}
-				break;
 			case BlockingExecutorRole::kBlockingIo:
 				metrics.blocking_io_jobs_submitted.fetch_add(1, std::memory_order_relaxed);
 				if (current_depth > metrics.blocking_io_peak_queue_depth.load(std::memory_order_relaxed))
@@ -55,11 +48,6 @@ namespace prism
 			auto& metrics = RuntimeMetrics::Instance();
 			switch (role)
 			{
-			case BlockingExecutorRole::kDbRead:
-				metrics.db_read_enqueue_wait_total_us.fetch_add(wait_us, std::memory_order_relaxed);
-				metrics.db_read_exec_time_total_us.fetch_add(exec_us, std::memory_order_relaxed);
-				metrics.db_read_jobs_completed.fetch_add(1, std::memory_order_relaxed);
-				break;
 			case BlockingExecutorRole::kBlockingIo:
 				metrics.blocking_io_enqueue_wait_total_us.fetch_add(wait_us, std::memory_order_relaxed);
 				metrics.blocking_io_exec_time_total_us.fetch_add(exec_us, std::memory_order_relaxed);
@@ -76,30 +64,14 @@ namespace prism
 		}
 #endif
 
-			constexpr std::size_t kDefaultLaneThreads = 4;
-		// Serial lanes each own exactly one dedicated worker.
-		constexpr std::size_t kSerialLaneThreads = 3;
-		constexpr std::size_t kMinLaneThreads = kSerialLaneThreads + 2;
-
-		// Resolves db-read / blocking-io worker counts from options. When the
-		// requested lane total exceeds max_lane_threads, the parallel lanes are
-		// scaled down proportionally while the serial lanes stay dedicated.
-		std::pair<std::size_t, std::size_t> ResolveLaneThreads(const AsyncRuntimeOptions& options)
+		std::size_t BlockingIoThreads(const AsyncRuntimeOptions& options)
 		{
-			// Lanes never run with zero workers (the executor clamps to one), so
-			// normalize before comparing against the budget — a requested 0 still
-			// costs a thread.
-			std::size_t read = std::max<std::size_t>(options.db_read_threads != kDefaultLaneThreads ? options.db_read_threads : options.db_threads, 1);
-			std::size_t io = std::max<std::size_t>(options.blocking_io_threads, 1);
-			if (options.max_lane_threads != 0 && read + io + kSerialLaneThreads > options.max_lane_threads)
-			{
-				const std::size_t parallel = std::max(options.max_lane_threads, kMinLaneThreads) - kSerialLaneThreads;
-				// The scaled io share is clamped into [1, parallel-1] so read
-				// keeps at least one worker and the pair never exceeds budget.
-				io = std::clamp<std::size_t>((parallel * io) / (read + io), 1, parallel - 1);
-				read = parallel - io;
-			}
-			return { read, io };
+			constexpr std::size_t dedicated = 3; // Write, compaction and serial file.
+			const auto requested = std::max<std::size_t>(1, options.blocking_io_threads);
+			if (options.max_lane_threads == 0)
+				return requested;
+			const auto budget = std::max(options.max_lane_threads, dedicated + 1);
+			return std::min(requested, budget - dedicated);
 		}
 
 		// Sleeping workers rescan peers on these idle timeouts: a worker blocked
@@ -267,9 +239,6 @@ namespace prism
 #ifdef PRISM_RUNTIME_METRICS
 		switch (role_)
 		{
-		case BlockingExecutorRole::kDbRead:
-			RuntimeMetrics::Instance().db_read_steal_attempts.fetch_add(1, std::memory_order_relaxed);
-			break;
 		case BlockingExecutorRole::kBlockingIo:
 			RuntimeMetrics::Instance().blocking_io_steal_attempts.fetch_add(1, std::memory_order_relaxed);
 			break;
@@ -312,9 +281,6 @@ namespace prism
 #ifdef PRISM_RUNTIME_METRICS
 			switch (role_)
 			{
-			case BlockingExecutorRole::kDbRead:
-				RuntimeMetrics::Instance().db_read_steal_successes.fetch_add(1, std::memory_order_relaxed);
-				break;
 			case BlockingExecutorRole::kBlockingIo:
 				RuntimeMetrics::Instance().blocking_io_steal_successes.fetch_add(1, std::memory_order_relaxed);
 				break;
@@ -496,10 +462,8 @@ namespace prism
 
 	AsyncRuntime::AsyncRuntime(CpuThreadPool& cpu_pool, AsyncRuntimeOptions options)
 	    : cpu_executor_(cpu_pool)
-	    , db_read_executor_(ResolveLaneThreads(options).first, BlockingExecutorRole::kDbRead,
-	          BlockingExecutorOptions{ .enable_stealing = true })
 	    , db_write_executor_()
-	    , blocking_io_executor_(ResolveLaneThreads(options).second, BlockingExecutorRole::kBlockingIo)
+	    , blocking_io_executor_(BlockingIoThreads(options), BlockingExecutorRole::kBlockingIo)
 	    , io_dispatcher_(blocking_io_executor_)
 	    , compaction_executor_(1, BlockingExecutorRole::kCompaction, BlockingExecutorOptions{ .enable_stealing = false })
 	    , serial_file_executor_()
@@ -508,7 +472,7 @@ namespace prism
 
 	bool AsyncRuntime::IsCurrentWorker() const noexcept
 	{
-		return db_read_executor_.IsCurrentWorker() || db_write_executor_.IsCurrentWorker() || blocking_io_executor_.IsCurrentWorker()
+		return db_write_executor_.IsCurrentWorker() || blocking_io_executor_.IsCurrentWorker()
 		    || compaction_executor_.IsCurrentWorker() || serial_file_executor_.IsCurrentWorker();
 	}
 

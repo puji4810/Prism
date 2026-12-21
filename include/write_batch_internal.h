@@ -14,6 +14,20 @@ namespace prism
 	public:
 		using SequenceNumber = uint64_t;
 
+		static WriteBatch SinglePut(const Slice& key, const Slice& value)
+		{
+			WriteBatch batch;
+			batch.Put(key, value);
+			return batch;
+		}
+
+		static WriteBatch SingleDelete(const Slice& key)
+		{
+			WriteBatch batch;
+			batch.Delete(key);
+			return batch;
+		}
+
 		// Return the number of entries in the batch.
 		static int Count(const WriteBatch* batch);
 
