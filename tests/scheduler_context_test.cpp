@@ -3,6 +3,8 @@
 #include <atomic>
 #include <chrono>
 #include <gtest/gtest.h>
+#include <memory>
+#include <semaphore>
 #include <thread>
 #include <vector>
 
@@ -318,4 +320,102 @@ TEST(SchedulerContextTest, CaptureContextFromExternalThreadIsInvalid)
 	external.join();
 
 	EXPECT_TRUE(ctx_invalid.load()) << "CaptureContext from a non-worker, non-destructor thread must return invalid context";
+}
+
+TEST(SchedulerContextTest, InlineBudgetRenewsOnlyWithoutQueuedWork)
+{
+	std::binary_semaphore parked(0), release(0), done(0);
+	CpuThreadPool pool(2);
+	pool.Submit([&] {
+		parked.release();
+		release.acquire();
+	});
+	parked.acquire();
+	pool.Submit([&] {
+		for (std::size_t i = 0; i < 2 * CpuThreadPool::kInlineBudget; ++i)
+			EXPECT_TRUE(pool.TryConsumeInlineBudget());
+		// This worker drains its own FIFO. Check all three pressure levels
+		// as the backlog shrinks, without racing a stealing peer.
+		for (int pending = 8; pending >= 1; --pending)
+		{
+			pool.Submit([&, pending] {
+				constexpr int by_depth[] = { 0, 16, 8, 8, 4, 4, 4, 4, 4 };
+				const int budget = by_depth[pending];
+				for (int i = 0; i < budget; ++i)
+					EXPECT_TRUE(pool.TryConsumeInlineBudget());
+				EXPECT_FALSE(pool.TryConsumeInlineBudget());
+			});
+		}
+		pool.Submit([&] { done.release(); });
+		EXPECT_FALSE(pool.TryConsumeInlineBudget());
+	});
+	EXPECT_TRUE(done.try_acquire_for(5s));
+	release.release();
+}
+
+TEST(SchedulerContextTest, RemoteContinuationCanWakePeerOfBusyWorker)
+{
+	std::binary_semaphore parked(0), release(0), done(0);
+	CpuThreadPool::Context preferred;
+	CpuThreadPool pool(2);
+	pool.Submit([&] {
+		preferred = pool.CaptureContext();
+		parked.release();
+		release.acquire();
+	});
+	parked.acquire();
+	pool.SubmitContinuation(preferred, [&] {
+		EXPECT_EQ(CpuThreadPool::Current(), &pool);
+		EXPECT_NE(pool.CaptureContext(), preferred);
+		done.release();
+	});
+	EXPECT_TRUE(done.try_acquire_for(5s));
+	release.release();
+}
+
+TEST(SchedulerContextTest, ParallelChildCanRunWhileParentStaysOccupied)
+{
+	std::binary_semaphore done(0), release(0);
+	CpuThreadPool pool(2);
+	pool.Submit([&] {
+		const auto parent = pool.CaptureContext();
+		EXPECT_TRUE(PollUntil([&] { return pool.HasIdleWorkers(); }));
+		pool.SubmitParallel([&, parent, value = std::make_unique<int>(42)] {
+			EXPECT_EQ(CpuThreadPool::Current(), &pool);
+			EXPECT_NE(pool.CaptureContext(), parent);
+			EXPECT_EQ(*value, 42);
+			done.release();
+		});
+		release.acquire();
+	});
+
+	const bool progressed = done.try_acquire_for(5s);
+	release.release();
+	EXPECT_TRUE(progressed);
+}
+
+TEST(SchedulerContextTest, ParallelFallsBackToLocalFifoWhenPeerIsBusy)
+{
+	std::binary_semaphore busy(0), release(0), done(0);
+	std::atomic<int> next{ 0 };
+	CpuThreadPool pool(2);
+	pool.SubmitParallel([&] {
+		busy.release();
+		release.acquire();
+	});
+	const bool held = busy.try_acquire_for(5s);
+	pool.Submit([&] {
+		pool.Submit([&] { EXPECT_EQ(next.fetch_add(1), 1); });
+		pool.SubmitParallel(CpuThreadPool::Job([&] { EXPECT_EQ(next.fetch_add(1), 2); }));
+		pool.Submit(CpuThreadPool::Job([&] {
+			EXPECT_EQ(next.fetch_add(1), 3);
+			done.release();
+		}));
+		EXPECT_EQ(next.fetch_add(1), 0);
+	});
+	const bool finished = done.try_acquire_for(5s);
+	EXPECT_EQ(next.load(), 4);
+	release.release();
+	EXPECT_TRUE(held);
+	EXPECT_TRUE(finished);
 }

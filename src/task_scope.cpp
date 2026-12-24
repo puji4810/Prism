@@ -105,14 +105,13 @@ namespace prism
 	}
 
 	TaskScope::TaskScope(ExecutorRef executor)
-	    : executor_(executor)
-	    , quarantine_(std::make_shared<Quarantine>())
+	    : TaskScope(executor, StopToken{ })
 	{
 	}
 
 	TaskScope::TaskScope(ExecutorRef executor, StopToken parent_token)
 	    : executor_(executor)
-	    , parent_token_(std::move(parent_token))
+	    , token_(stop_source_.Token(std::move(parent_token)))
 	    , quarantine_(std::make_shared<Quarantine>())
 	{
 	}
@@ -125,13 +124,16 @@ namespace prism
 
 	void TaskScope::RequestStop() noexcept { stop_source_.RequestStop(); }
 
-	bool TaskScope::StopRequested() const noexcept { return GetStopToken().StopRequested(); }
+	bool TaskScope::StopRequested() const noexcept { return token_.StopRequested(); }
 
-	StopToken TaskScope::GetStopToken() const { return stop_source_.Token(parent_token_); }
+	StopToken TaskScope::GetStopToken() const { return token_; }
 
 	void TaskScope::Join()
 	{
-		std::unique_lock lock(join_mutex_);
+		if (auto* pool = CpuThreadPool::Current(); pool && executor_.As<CpuThreadPool>() == pool && InFlight() != 0)
+			pool->HelpChildren(children_);
+
+		std::unique_lock lock(children_.mutex);
 		join_cv_.wait(lock, [this] { return in_flight_.load(std::memory_order_acquire) == 0; });
 	}
 
@@ -141,15 +143,80 @@ namespace prism
 
 	const Quarantine& TaskScope::QuarantineSink() const noexcept { return *quarantine_; }
 
-	void TaskScope::BeginChild() { in_flight_.fetch_add(1, std::memory_order_acq_rel); }
+	bool TaskScope::JoinAwaiter::await_ready() const noexcept
+	{
+		if (scope_.InFlight() != 0)
+			return false;
+		auto* pool = CpuThreadPool::Current();
+		return !pool || pool->TryConsumeInlineBudget();
+	}
+
+	void TaskScope::JoinAwaiter::await_suspend(std::coroutine_handle<> handle)
+	{
+		auto* pool = CpuThreadPool::Current();
+		if (!pool)
+			pool = scope_.resume_pool_;
+		pending_ = std::make_shared<std::coroutine_handle<>>(handle);
+		JoinWaiter waiter{ pending_, pool, pool ? pool->CaptureContext() : CpuThreadPool::Context{ }, scope_.executor_ };
+		{
+			std::lock_guard lock(scope_.children_.mutex);
+			if (scope_.InFlight() != 0)
+			{
+				scope_.waiters_.push_back(waiter);
+				return;
+			}
+		}
+		// Completion raced registration, or a ready join exhausted its budget.
+		// Posting may immediately resume and destroy this frame.
+		waiter.Post();
+	}
+
+	void TaskScope::JoinWaiter::Post() const
+	{
+		if (pending.expired())
+			return;
+		auto resume = [weak = pending] {
+			if (auto handle = weak.lock())
+				handle->resume();
+		};
+		if (pool)
+			pool->SubmitContinuation(context, std::move(resume));
+		else
+			executor.Submit(std::move(resume));
+	}
+
+	void TaskScope::SubmitChild(InlineJob job)
+	{
+		in_flight_.fetch_add(1, std::memory_order_acq_rel);
+		try
+		{
+			if (auto* pool = executor_.As<CpuThreadPool>())
+				pool->SubmitJob(detail::ScopedJob{ children_, std::move(job) });
+			else
+				executor_.Submit(std::move(job));
+		}
+		catch (...)
+		{
+			// A rejected submission has no child to publish completion.
+			FinishChild();
+			throw;
+		}
+	}
 
 	void TaskScope::FinishChild() noexcept
 	{
-		if (in_flight_.fetch_sub(1, std::memory_order_acq_rel) == 1)
+		std::vector<JoinWaiter> ready;
 		{
-			std::lock_guard lock(join_mutex_);
+			std::lock_guard lock(children_.mutex);
+			if (in_flight_.fetch_sub(1, std::memory_order_acq_rel) != 1)
+				return;
+			ready.swap(waiters_);
 			join_cv_.notify_all();
 		}
+		// A synchronous joiner or the first resumed coroutine can destroy
+		// the scope now. Dispatch only from the detached batch.
+		for (const auto& waiter : ready)
+			waiter.Post();
 	}
 
 } // namespace prism

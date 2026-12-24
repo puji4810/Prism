@@ -2,13 +2,18 @@
 
 Date: 2026-06-01
 
+> Update for `n-next` on 2026-12-24. The [current scheduler](thread_pool.md)
+> routes ready jobs directly to workers. A dedicated patrol thread handles
+> wakeups. The serial write executor handles write pacing and L0 slowdown
+> deadlines. The measurements below describe the earlier implementations.
+
 This note answers the scheduler/routing concern directly: the old design had too many logical scheduler roles on the hot path. The current direction is to keep concrete physical isolation where it protects correctness or prevents blocking, while avoiding forwarding adapters and implicit runtime ownership.
 
 ## Executive Summary
 
 The scheduler design is partially over-built. The useful parts are:
 
-- `CpuThreadPool`: keep as the caller-owned CPU executor, timer source, affinity source, work-stealing pool, and reactor-read resume target.
+- `CpuThreadPool`: keep as the caller-owned CPU executor, affinity source, work-stealing pool, and reactor-read resume target.
 - `db_read_executor`: keep for `AsyncDB::GetAsync` calls into synchronous `DBImpl::Get`, because those calls can block on table reads, cache misses, and DB metadata locks.
 - `db_write_executor`: keep as a fixed single-thread lane for per-DB `WriteCoordinator` drain and grouped WAL commit control.
 - `blocking_io_executor`: keep for file I/O calls that may block and for metadata operations.
@@ -20,7 +25,7 @@ The redundant or high-cost parts addressed by the current cleanup are:
 - `AsyncDB::GetAsync` should not route through the CPU continuation pool. It is synchronous DB read work from the implementation perspective and should use `db_read_executor`.
 - `AsyncDB::{PutAsync,DeleteAsync,WriteAsync}` should not be generic executor lambdas. They enqueue `AsyncWriteOp` requests into the DB-owned coordinator.
 - Split routing hooks are no longer justified. `AsyncOp` now submits to the executor reference it receives and resumes inline on the completing worker, except reactor-backed reads, which schedule coroutine resume on `CpuThreadPool`.
-- The priority dispatcher should not sit on the normal priority-0 foreground path. It is useful for non-zero priority/background fallback and delayed tasks, but it is too expensive as the default submit path.
+- Direct worker queues keep the dispatcher off the foreground path.
 - `AsyncEnvBackendMode::kThreadPool` and `kBlockingLane` resolved to the same `blocking_io_executor`; the runtime enum was removed and `AsyncEnv` now has one explicit file-I/O policy.
 
 ## Current Target Topology
@@ -80,11 +85,7 @@ The current worktree contains these aligned changes:
 - `AsyncDB::OpenAsync` routes through `blocking_io_executor`.
 - `AsyncDB::GetAsync` routes through `db_read_executor`, keeping synchronous DB reads off the CPU continuation pool.
 - `AsyncDB::{PutAsync,DeleteAsync,WriteAsync}` enqueue `AsyncWriteOp` requests into the per-DB `WriteCoordinator`, which drains on `db_write_executor`.
-- `CpuThreadPool::Submit()` submits with priority `0`, enabling the direct worker-local fast path.
-- `CpuThreadPool::SubmitWithPriority(job, 0)` routes directly to worker-local queues:
-  - worker self-submit goes back to the same worker;
-  - external submit uses a round-robin worker choice;
-  - stealing remains available to balance load.
+- `CpuThreadPool::Submit()` routes directly to worker-local queues. Nested work stays local and external submissions use round-robin routing. Workers can steal from peers.
 - `AsyncOp<T>` and `AsyncOp<void>` resume the awaiting coroutine inline on the worker that completed the operation, avoiding a second queue hop for generic executor work.
 - `AsyncOp` state no longer uses a virtual `StateBase::Execute()/ConsumeValue()` dispatch layer.
 - `ExecutorRef` is submit-only. This makes the execution target explicit without a virtual scheduler interface.
@@ -281,7 +282,7 @@ Implemented after the mutex/callable cleanup:
 
 - Added `InlineJob`, a move-only `void()` job wrapper with 128-byte inline storage and heap fallback for larger or over-aligned callables.
 - Changed executor queues and `CpuThreadPool` submissions to use `InlineJob` instead of `std::move_only_function<void()>`.
-- Added C++20 `requires`-constrained `CpuThreadPool::Submit(F&&)`, `SubmitAfter(F&&)`, and `SubmitIn(F&&)` overloads. Concrete scheduler call sites now construct the callable directly inside the target queue entry where possible.
+- Added C++20 `requires`-constrained `CpuThreadPool::Submit(F&&)` and `SubmitIn(F&&)` overloads. Concrete scheduler call sites now construct the callable directly inside the target queue entry where possible.
 - Routed generic async work through `ExecutorRef` so `AsyncDB`, file I/O, and structured task code can target concrete executors without adapters.
 
 Validation:
@@ -313,7 +314,7 @@ kv_bench --run=async --bench=mixed --clients=8 --workers=8 --ops=200000 \
 
 ### 1. Keep `CpuThreadPool` for short CPU work and resumes
 
-Do not put blocking DB or file work on `CpuThreadPool`. Use it for short continuations, delayed work, affinity-sensitive CPU jobs, and reactor read coroutine resumes.
+Do not put blocking DB or file work on `CpuThreadPool`. Use it for short continuations, affinity-sensitive CPU jobs, and reactor read coroutine resumes.
 
 Rationale:
 
@@ -376,7 +377,7 @@ Risk: medium. Lifetime and resume-before-suspend safety must remain exactly as t
 Implemented scheduler-side direction:
 
 - `ExecutorRef::Job` is now `InlineJob`, with inline storage and static invoke/move/destroy thunks.
-- Concrete `CpuThreadPool` producers can call `Submit(F&&)` / `SubmitAfter(F&&)` / `SubmitIn(F&&)` and construct jobs directly into queue storage.
+- Concrete `CpuThreadPool` producers can call `Submit(F&&)` or `SubmitIn(F&&)` and construct jobs directly into queue storage.
 - `AsyncDB` foreground operations now use the concrete DB executor path.
 
 ### P0: Specialize hot `AsyncDB::GetAsync` capture/setup
@@ -402,7 +403,7 @@ ABI/register-argument ring-buffer idea:
 
 - Do not make this a generic `CpuThreadPool` API first. The current generic job call already passes the inline job storage pointer as a register argument (`invoke_(ptr_)`), while the captured callable state still lives in memory. A generic ABI-shaped job path would add complexity without clearly attacking the largest remaining costs.
 - Revisit it only as part of a concrete hot `AsyncDB::GetAsync` operation state. A fixed point-read job can store stable ownership in the operation state, then call a normal function such as `RunGetJob(op, db_state, key_data, key_size, flags)`, allowing the small scalar fields to use ABI register passing at the worker call site.
-- If a ring buffer is introduced, its primary justification should be reducing priority-0 queue mutex/object movement on a measured hot path. Register argument passing is a secondary benefit, not the main design reason.
+- If a ring buffer is introduced, its primary justification should be reducing worker queue mutex/object movement on a measured hot path. Register argument passing is a secondary benefit, not the main design reason.
 - Key lifetime is the main correctness constraint: any queued `key_data/key_size` pair must point into the concrete operation state or another stable owner, never into a temporary caller string.
 
 ### P1: Keep hotspot runs on `--no_latency`
@@ -422,8 +423,8 @@ Risk: low.
 Possible next steps:
 
 - Keep the current mutex queue until a repeatable benchmark proves it is limiting throughput.
-- If needed, replace only the priority-0 worker-local queue with an MPSC queue for external submits plus a local deque for worker-owned tasks.
-- Keep the priority/lazy queues unchanged; they are not the foreground hot path anymore.
+- If needed, replace only the worker-local queue with an MPSC queue for external submits plus a local deque for worker-owned tasks.
+- Keep write pacing and L0 slowdown on the serial write executor.
 
 Risk: high. Queue rewrites are easy to get wrong around shutdown, stealing, and affinity.
 

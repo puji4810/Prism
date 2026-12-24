@@ -5,9 +5,12 @@
 #include "scheduler.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <semaphore>
@@ -62,7 +65,7 @@ namespace prism
 
 		explicit BlockingExecutor(std::size_t thread_count = 1,
 		    BlockingExecutorRole role = BlockingExecutorRole::kGeneric,
-		    BlockingExecutorOptions options = {});
+		    BlockingExecutorOptions options = {}, CpuThreadPool* resume_pool = nullptr);
 		~BlockingExecutor();
 
 		BlockingExecutor(const BlockingExecutor&) = delete;
@@ -87,6 +90,7 @@ namespace prism
 		}
 		bool Empty() const;
 		bool IsCurrentWorker() const noexcept;
+		CpuThreadPool* DefaultResumePool() const noexcept { return resume_pool_; }
 		std::size_t WorkerCount() const noexcept { return shards_.size(); }
 
 	private:
@@ -108,6 +112,7 @@ namespace prism
 		// Upper bound on one steal/share transfer, bounding lock hold time.
 		static constexpr std::size_t kMaxStealBatch = 128;
 
+		CpuThreadPool* resume_pool_;
 		BlockingExecutorRole role_{ BlockingExecutorRole::kGeneric };
 		BlockingExecutorOptions options_;
 		std::atomic<bool> stopping_{ false };
@@ -125,7 +130,8 @@ namespace prism
 	public:
 		using Job = InlineJob;
 
-		SerialExecutor();
+		explicit SerialExecutor(CpuThreadPool* resume_pool = nullptr,
+		    std::chrono::microseconds spin_budget = std::chrono::microseconds::zero());
 		~SerialExecutor();
 
 		SerialExecutor(const SerialExecutor&) = delete;
@@ -134,28 +140,44 @@ namespace prism
 		SerialExecutor& operator=(SerialExecutor&&) = delete;
 
 		void Submit(Job work);
+		void SubmitAfter(std::chrono::microseconds delay, Job work);
 		bool Empty() const;
 		bool Done() const;
+		CpuThreadPool* DefaultResumePool() const noexcept { return resume_pool_; }
 		bool IsCurrentWorker() const noexcept;
 
 	private:
 		void WorkerLoop();
+		void WaitForFollowup(std::unique_lock<std::mutex>& lock);
 
+		CpuThreadPool* resume_pool_;
+		const std::chrono::microseconds spin_budget_;
+		// Updated under mutex_. Only the bounded poll reads this unlocked.
+		std::atomic<bool> polling_{ false };
+		bool sleeping_ = false;
 		mutable std::mutex mutex_;
 		std::condition_variable cv_;
 		std::deque<Job> queue_;
-		std::jthread worker_;
+		std::multimap<std::chrono::steady_clock::time_point, Job> timers_;
 		bool stopping_{ false };
 		bool running_{ false };
+		// Start after all worker state exists and join before destroying it.
+		std::jthread worker_;
 	};
 
 	struct AsyncRuntimeOptions
 	{
 		std::size_t blocking_io_threads = 4;
-		// Budget for blocking I/O plus one worker each for writes, compaction
-		// and ordered file operations. Zero is uncapped. The minimum is four.
+		// Budget for blocking I/O, writes, compaction, optional flush and
+		// ordered file operations. Zero is uncapped. The minimum is four.
 		// The caller-owned CPU pool and optional reactor pump are excluded.
 		std::size_t max_lane_threads = 0;
+		// Briefly wait for a WAL completion or the resumed client's next
+		// submission. Zero parks immediately. Other lanes always park.
+		std::chrono::microseconds write_spin_budget{ 5 };
+		// Share one extra builder across DBs. With fewer than five lanes,
+		// compaction also handles flushes to preserve a blocking I/O worker.
+		bool enable_parallel_flush = false;
 	};
 
 	class AsyncRuntime
@@ -172,16 +194,19 @@ namespace prism
 		SerialExecutor& DbWriteExecutor() noexcept { return db_write_executor_; }
 		BlockingExecutor& BlockingIoExecutor() noexcept { return blocking_io_executor_; }
 		BlockingExecutor& CompactionExecutor() noexcept { return compaction_executor_; }
+		// Null selects the shared, cooperative compaction worker.
+		BlockingExecutor* FlushExecutor() noexcept { return flush_executor_.get(); }
 		SerialExecutor& SerialFileExecutor() noexcept { return serial_file_executor_; }
 		IoDispatcher& Io() noexcept { return io_dispatcher_; }
 
 		const CpuThreadPool& CpuExecutor() const noexcept { return cpu_executor_; }
+		static bool IsDedicatedWorker() noexcept;
 		bool IsCurrentWorker() const noexcept;
 		// Number of threads owned by this runtime's lane executors
-		// (blocking-io + write + compaction + serial-file).
+		// (blocking-io + write + compaction + optional flush + serial-file).
 		std::size_t LaneThreadCount() const noexcept
 		{
-			return blocking_io_executor_.WorkerCount() + compaction_executor_.WorkerCount() + 2;
+			return blocking_io_executor_.WorkerCount() + compaction_executor_.WorkerCount() + (flush_executor_ ? 1 : 0) + 2;
 		}
 
 	private:
@@ -190,6 +215,7 @@ namespace prism
 		BlockingExecutor blocking_io_executor_;
 		IoDispatcher io_dispatcher_;
 		BlockingExecutor compaction_executor_;
+		std::unique_ptr<BlockingExecutor> flush_executor_;
 		SerialExecutor serial_file_executor_;
 	};
 

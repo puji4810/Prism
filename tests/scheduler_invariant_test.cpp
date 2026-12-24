@@ -6,6 +6,7 @@
 
 #include "scheduler.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <gtest/gtest.h>
@@ -219,122 +220,91 @@ TEST(SchedulerInvariantTest, ZeroWakeupEmptySchedulerMainSubmit)
 	EXPECT_TRUE(done.load());
 }
 
-// ---------------------------------------------------------------------------
-// INVARIANT 5: PriorityTasksAllCompleteNoStarvation
-//
-// Submit tasks with mixed priorities to the priority-queue path. Every task
-// must execute exactly once, and no priority level must starve. This
-// characterizes the priority heap dispatch behavior before refactoring.
-// ---------------------------------------------------------------------------
-TEST(SchedulerInvariantTest, PriorityTasksAllCompleteNoStarvation)
+TEST(SchedulerInvariantTest, SubmitOverloadsDrainAcrossIdleTransitions)
 {
-	CpuThreadPool scheduler(2);
-
-	auto counter = std::make_shared<std::atomic<int>>(0);
-	constexpr int kNumTasks = 500;
-
-	for (int i = 0; i < kNumTasks; ++i)
+	// Cover both Submit overloads without a later submit to rescue a stranded tail.
+	constexpr std::array kSizes{ 1, 2, 17, 64, 128, 257 };
+	constexpr int kRounds = 24;
+	std::vector<std::atomic<int>> visits(kRounds * kSizes.back());
+	int submitted = 0;
+	std::atomic<int> completed{ 0 };
 	{
-		scheduler.SubmitWithPriority([counter]() { counter->fetch_add(1, std::memory_order_relaxed); }, static_cast<std::size_t>(i % 10));
-	}
-
-	ASSERT_TRUE(PollUntil([&] { return counter->load(std::memory_order_acquire) == kNumTasks; }, 10s))
-	    << "Priority tasks not all completed: " << counter->load() << "/" << kNumTasks;
-	EXPECT_EQ(counter->load(), kNumTasks);
-}
-
-// ---------------------------------------------------------------------------
-// INVARIANT 6: SamePriorityTasksAllComplete
-//
-// Submit many tasks with identical priority. All must execute without loss
-// or starvation, verifying FIFO-approximate behavior within the same priority
-// bucket.
-// ---------------------------------------------------------------------------
-TEST(SchedulerInvariantTest, SamePriorityTasksAllComplete)
-{
-	CpuThreadPool scheduler(4);
-
-	auto counter = std::make_shared<std::atomic<int>>(0);
-	constexpr int kNumTasks = 1000;
-	constexpr std::size_t kPriority = 42;
-
-	for (int i = 0; i < kNumTasks; ++i)
-	{
-		scheduler.SubmitWithPriority([counter]() { counter->fetch_add(1, std::memory_order_relaxed); }, kPriority);
-	}
-
-	ASSERT_TRUE(PollUntil([&] { return counter->load(std::memory_order_acquire) == kNumTasks; }, 10s))
-	    << "Same-priority tasks not all completed: " << counter->load() << "/" << kNumTasks;
-	EXPECT_EQ(counter->load(), kNumTasks);
-}
-
-// ---------------------------------------------------------------------------
-// INVARIANT 7: ConcurrentPrioritySubmissionPreservesProgress
-//
-// Multiple threads concurrently submitting tasks with mixed priorities must
-// not drop any task. This stress-tests priority_mutex_ and priority_queue_
-// under concurrent access.
-// ---------------------------------------------------------------------------
-TEST(SchedulerInvariantTest, ConcurrentPrioritySubmissionPreservesProgress)
-{
-	CpuThreadPool scheduler(4);
-
-	auto counter = std::make_shared<std::atomic<int>>(0);
-	constexpr int kThreads = 4;
-	constexpr int kPerThread = 200;
-
-	std::vector<std::thread> threads;
-	for (int t = 0; t < kThreads; ++t)
-	{
-		threads.emplace_back([&scheduler, counter, t]() {
-			for (int i = 0; i < kPerThread; ++i)
+		CpuThreadPool scheduler(2);
+		for (int round = 0; round < kRounds; ++round)
+		{
+			if (round % 3 == 0)
+				std::this_thread::sleep_for(1ms);
+			const int count = kSizes[round % kSizes.size()];
+			for (int i = 0; i < count; ++i)
 			{
-				scheduler.SubmitWithPriority(
-				    [counter]() { counter->fetch_add(1, std::memory_order_relaxed); }, static_cast<std::size_t>((i + t) % 10));
+				auto job = [&, id = submitted++] {
+					++visits[id];
+					++completed;
+				};
+				if (i % 2 == 0)
+					scheduler.Submit(std::move(job));
+				else
+					scheduler.Submit(CpuThreadPool::Job(std::move(job)));
 			}
-		});
+			ASSERT_TRUE(PollUntil([&] { return completed.load() == submitted; })) << "round " << round;
+		}
 	}
-
-	for (auto& th : threads)
-		th.join();
-
-	const int expected = kThreads * kPerThread;
-	ASSERT_TRUE(PollUntil([&] { return counter->load(std::memory_order_acquire) == expected; }, 10s))
-	    << "Concurrent priority submits lost tasks: " << counter->load() << "/" << expected;
-	EXPECT_EQ(counter->load(), expected);
+	for (int i = 0; i < submitted; ++i)
+		EXPECT_EQ(visits[i].load(), 1) << "job " << i;
 }
 
-// ---------------------------------------------------------------------------
-// INVARIANT 8: HighPriorityTasksProgressUnderConcurrentLoad
-//
-// Under sustained concurrent submission of mixed-priority tasks, high-priority
-// tasks must eventually complete. This guards against unbounded starvation
-// where low-priority tasks could consume all worker capacity.
-// ---------------------------------------------------------------------------
-TEST(SchedulerInvariantTest, HighPriorityTasksProgressUnderConcurrentLoad)
+TEST(SchedulerInvariantTest, QueuedJobsWaitForWorkerCapacity)
 {
+	std::counting_semaphore<2> started(0), release(0);
+	std::binary_semaphore first_job(0);
+	std::atomic<int> completed{ 0 };
 	CpuThreadPool scheduler(2);
+	for (int i = 0; i < 2; ++i)
+		scheduler.Submit([&] {
+			started.release();
+			release.acquire();
+		});
 
-	auto counter = std::make_shared<std::atomic<int>>(0);
-	constexpr int kHighPriority = 100;
-	constexpr int kLowPriority = 2000;
-	constexpr std::size_t kHighPri = 1000;
-	constexpr std::size_t kLowPri = 1;
-
-	// Submit high-priority tasks first, then flood with low-priority.
-	for (int i = 0; i < kHighPriority; ++i)
+	if (!started.try_acquire_for(2s) || !started.try_acquire_for(2s))
 	{
-		scheduler.SubmitWithPriority([counter]() { counter->fetch_add(1, std::memory_order_relaxed); }, kHighPri);
-	}
-	for (int i = 0; i < kLowPriority; ++i)
-	{
-		scheduler.SubmitWithPriority([counter]() { counter->fetch_add(1, std::memory_order_relaxed); }, kLowPri);
+		release.release(2);
+		FAIL() << "Both workers must be occupied before queueing work";
 	}
 
-	const int expected = kHighPriority + kLowPriority;
-	ASSERT_TRUE(PollUntil([&] { return counter->load(std::memory_order_acquire) == expected; }, 15s))
-	    << "Mixed high/low priority tasks not all completed: " << counter->load() << "/" << expected;
-	EXPECT_EQ(counter->load(), expected);
+	// The patrol thread must leave user jobs to workers.
+	// One returning worker must then drain the burst, including its peer's queue.
+	constexpr int kJobs = 65;
+	for (int i = 0; i < kJobs; ++i)
+		scheduler.Submit([&] {
+			if (++completed == 1)
+				first_job.release();
+		});
+	EXPECT_FALSE(first_job.try_acquire_for(10ms));
+	release.release();
+	const bool drained = PollUntil([&] { return completed.load() == kJobs; }, 2s);
+	release.release();
+	EXPECT_TRUE(drained);
+}
+
+TEST(SchedulerInvariantTest, PeerRescuesSingleChildAcrossIdleTransitions)
+{
+	std::binary_semaphore child_done(0), release_owner(0), owner_done(0);
+	CpuThreadPool scheduler(2);
+	for (int round = 0; round < 20; ++round)
+	{
+		// Let both workers park. A single child stays below the share
+		// threshold and its owner blocks without giving the peer a hint.
+		std::this_thread::sleep_for(1ms);
+		scheduler.Submit([&] {
+			scheduler.Submit([&] { child_done.release(); });
+			release_owner.acquire();
+			owner_done.release();
+		});
+		const bool rescued = child_done.try_acquire_for(2s);
+		release_owner.release();
+		ASSERT_TRUE(rescued) << "round " << round;
+		ASSERT_TRUE(owner_done.try_acquire_for(2s));
+	}
 }
 
 TEST(SchedulerInvariantTest, BurstThenIdleThenSingleSubmitKeepsWaking)

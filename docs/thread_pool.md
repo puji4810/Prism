@@ -22,121 +22,79 @@ A `Job` is an `InlineJob`, a move-only `void()` wrapper with inline storage and 
 
 ## 2. Architecture Overview
 
-The `CpuThreadPool` uses a **multi-queue dispatch** architecture with dedicated dispatcher threads and worker-local queues.
-
-### Components
-
-1. **CpuThreadPool**: Orchestrates worker threads and dispatchers. Maintains a `pending_list_` of idle workers.
-2. **WorkThread**: A pool of $N$ worker threads. Each thread has a private mutex-protected `std::deque` and a `std::counting_semaphore`.
-3. **Priority Dispatcher**: Processes a global `priority_queue_` and assigns tasks to idle workers.
-4. **Lazy Dispatcher**: Manages delayed tasks in a `lazy_queue_`. It promotes tasks to the priority dispatcher or directly to workers when their deadline expires.
-
-### Dispatch Flow
+Each pool owns N workers and one patrol thread. Only workers execute jobs
+during normal operation. The patrol thread sleeps indefinitely while the
+pool is idle.
 
 ```mermaid
-flowchart TD
-    subgraph Submission
-        Submit[Submit]
-        SubmitPri[SubmitWithPriority]
-        SubmitAfter[SubmitAfter]
-        SubmitIn[SubmitIn: Affinity]
-    end
-
-    subgraph InternalQueues
-        PriorityQ[(Priority Queue)]
-        LazyQ[(Timer Queue)]
-        WorkerQ[(Worker Local Queues)]
-    end
-
-    subgraph Dispatchers
-        PThread[Priority Dispatcher Thread]
-        LThread[Lazy Dispatcher Thread]
-    end
-
-    subgraph Workers
-        W1[Worker 1]
-        Wn[Worker N]
-    end
-
-    Submit --> WorkerQ
-    SubmitPri --> PriorityQ
-    SubmitAfter --> LazyQ
-    SubmitIn -.->|Bypass Dispatcher| WorkerQ
-
-    LThread -->|TryDispatch| WorkerQ
-    LThread -->|Fallback| PriorityQ
-    PThread -->|TryDispatch| WorkerQ
-    PThread -->|Dispatch to Idle| WorkerQ
-    WorkerQ --> W1
-    WorkerQ --> Wn
-
-    W1 -->|Job Finished & Idle| PThread
+flowchart LR
+    Submit[Submit] --> Local[Worker queues]
+    Parallel[SubmitParallel] -->|Prefer a waiting worker| Local
+    Context[SubmitIn / SubmitContinuation] --> Local
+    Local --> Workers[Workers]
+    Workers -->|First wake after full idle| Patrol[Patrol thread]
+    Patrol -->|Wake one idle peer| Workers
+    Workers -->|Steal| Local
 ```
-
-
-
----
 
 ## 3. Task Submission Paths
 
-### `Submit(job)`
+| Call | Destination |
+| --- | --- |
+| `Submit(job)` | Same-pool workers enqueue locally. External callers use round-robin selection. |
+| `SubmitParallel(job)` | Prefer a waiting worker. If none is found, use the same queue as `Submit`. |
+| `SubmitIn(context, job)` | A valid same-pool context selects its worker. Other contexts use ordinary `Submit` routing. |
+| `SubmitContinuation(context, job)` | Same-pool workers enqueue locally. Remote submissions prefer the captured worker or a round-robin choice and may use a sleeping neighbor. |
 
-Priority-0 tasks are pushed directly to a worker-local queue. A worker self-submit returns to the same worker queue; external submits use a round-robin worker choice. Work stealing remains available for balance.
+A worker removes a job from its ready queue before invoking it outside the
+queue lock. If that job calls `Submit`, the child is ready immediately. A peer
+can steal it while the parent runs, or the same worker can pick it up after
+the parent returns. Neither path needs a second submission or a patrol pass.
+All worker queues allow stealing, including jobs submitted through `SubmitIn`.
+If every worker is occupied, queued jobs wait for capacity.
 
-### `SubmitWithPriority(job, priority)`
+Use `Submit` for short jobs, especially when the parent will soon return.
+Use `SubmitParallel` for independent work that can overlap a busy parent.
+Only the parallel path searches for a waiting worker on a small submission.
+When the idle count is positive it scans at most one pass, starting at the
+ordinary destination. The selected queue still publishes and wakes under
+its lock. Another worker can claim that queue in the meantime, and a parent
+that returns quickly may steal its own child back. Neither API promises a
+different thread or makes it safe to synchronously wait on a full pool.
 
-Priority-0 submissions use the same direct path as `Submit(job)`. Non-zero priorities enter the fallback priority queue, where the **Priority Dispatcher** assigns work to idle workers.
+## 4. Work discovery and patrol
 
-### `SubmitAfter(deadline, job)`
+A worker registers for sleep under its queue mutex and scans its peers before
+waiting. Producers publish jobs and claim wakeups under that same mutex.
+A queue reaching 128 jobs can share a batch with an idle peer.
 
-Tasks are placed in a global `lazy_queue_` (min-heap ordered by deadline). The **Lazy Dispatcher** thread waits using `try_acquire_until`. Upon expiry, it attempts to find an idle worker via `TryDispatch`. If no workers are idle, the task is moved to the priority queue with maximum priority (`kLazyFallbackPriority`).
+The first wake from full idle requests patrol. An atomic flag retains the
+request if it arrives before the patrol thread starts waiting. Repeated
+requests coalesce. While any worker is active, the patrol thread sleeps
+for 100 µs between checks. With an idle peer available, two consecutive
+observations of the same nonempty queue prompt a wake so the peer can steal.
+The idle count and queue depths are hints. They provide no consistent global
+snapshot or latency guarantee.
 
-### `SubmitIn(context, job)` (Thread Affinity)
+Waiting workers also check for activity every 4 ms and rescan if a peer is
+active. A worker about to block can call `NotifyBeforeBlocking()` to wake a
+peer sooner. Neither mechanism preempts a running job. If every worker blocks
+waiting for jobs queued on this pool, progress requires a worker to return.
+Use asynchronous suspension or a separate blocking executor for such waits.
 
-Directly pushes a job into a specific worker's local queue, bypassing the global dispatchers. This is used for continuation on the same thread to improve cache locality.
+## 5. Shutdown and draining
 
-- **Context Capture**: `CaptureContext()` returns an instance-valid `Context` containing the scheduler pointer and worker index.
-- **Validation**: If the `Context` is invalid or belongs to a different scheduler instance, the scheduler falls back to a standard `Submit()`. In debug builds, a mismatch trace is emitted.
+1. Stop external submissions before destroying the pool. Debug builds assert
+   on external submissions after shutdown begins.
+2. Signal exit, wake the patrol thread and workers, then join them.
+3. A worker may have submitted to a peer that already exited. The destroying
+   thread drains all worker queues until a complete pass runs no jobs. Jobs
+   can still enqueue more work during this final drain.
 
----
+## 6. Exception policy
 
-## 4. Task Dispatch & Pending List
-
-To minimize contention on the global priority queue, workers do not "pull" from it. Instead, dispatchers "push" to workers.
-
-- When a worker finishes its current queue and was originally triggered by a dispatcher (marked via `QueuedJob::dispatched`), it re-registers itself in the `pending_list_` and wakes the priority dispatcher.
-- This ensures dispatchers only attempt to assign work when a worker is actually ready.
-
----
-
-## 5. Shutdown & Draining Contract
-
-The scheduler provides a robust shutdown sequence to ensure no tasks are lost, even those submitted re-entrantly during the shutdown process.
-
-### Destruction Sequence
-
-1. **Signal Exit**: `Exit()` sets an `exit_flag_` and wakes all dispatcher and worker threads.
-2. **Join Threads**: The scheduler joins the dispatcher threads first, then the worker threads.
-3. **Sequential Drain**: Once all threads are joined, the destructor enters a loop to drain any remaining tasks:
-  - All pending `SubmitAfter` tasks are promoted and executed.
-    - All tasks in the global `priority_queue_` are executed.
-    - Each worker's local queue is drained.
-4. **Re-entrancy**: Tasks executed during the drain phase are permitted to call `Submit`*. The drain loop continues until the system reaches a steady state (no new tasks generated).
-
-### Preconditions & Guarantees
-
-- **External Submissions**: Calling `Submit`* from a thread *not* managed by the scheduler during its destruction is **unsupported**. In debug builds, this triggers an assertion.
-- **Worker Submissions**: Submissions from within a job already running on a worker thread (or during the drain phase) are **supported and guaranteed to be executed**.
-
----
-
-## 6. Exception Policy
-
-The scheduler enforces a **fail-fast** exception policy:
-
-- Any exception escaping a `Job` is considered a critical programmer error.
-- All execution sites (`Consume` loop, `DrainRemaining`, and inline drain paths) are wrapped in `try/catch(...)`.
-- If an exception is caught, the scheduler calls `std::terminate()`.
+An exception escaping a job calls `std::terminate()`, both on a worker and
+during the final drain on the destroying thread.
 
 ---
 
@@ -151,26 +109,65 @@ The `BlockingExecutor` runs long-running synchronous operations on a dedicated t
 - **Compaction** — `CompactionController` submits `BackgroundCompaction` work to the dedicated compaction executor.
 - **Blocking file I/O** — reads and writes that cannot use the async `IoReactor` backend.
 
-By isolating these operations from the CPU thread pool, the `BlockingExecutor` ensures that a multi-second compaction never delays a sub-microsecond coroutine resume.
+The blocking I/O executor also handles cold table opens and `ReadAtAsyncCallback`
+completions. These callbacks can signal a waiter while the CPU pool is full.
+Keep callbacks short to leave capacity for other reads. Coroutine resumption
+uses the executor selected at the await site.
 
 ### SerialExecutor
 
-The `SerialExecutor` provides strict FIFO ordering on a single dedicated thread. It is used for:
-
-- **Ordered file writes** — `AsyncWritableFile` serializes append/sync operations through `SerialExecutor`, guaranteeing that writes complete in submission order without ticket-based condition variable overhead.
-
-Unlike the `CpuThreadPool`, `SerialExecutor` does not support priority dispatch or work-stealing. It is a simple single-threaded queue designed for correctness (ordering) rather than throughput parallelism.
+Each `SerialExecutor` runs immediate jobs in FIFO order on a single thread.
+The file executor serializes append and sync operations. The database write
+executor uses `SerialExecutor::SubmitAfter` for write pacing and L0 slowdown.
+Its worker waits for the earliest deadline and handles due retries before
+more immediate work. These retries use the write executor's own timer queue
+and never require a CPU pool timer thread.
 
 ---
 
-## 8. Structured Shutdown with TaskScope
+## 8. Joining a TaskScope
 
-The `CpuThreadPool` participates in Prism's structured concurrency model through `TaskScope`:
+`TaskScope::Submit` and `SubmitOperation` send each child to the scope's
+executor as a move-only `InlineJob`. On a CPU pool the job enters a worker's
+ready queue. Its inline storage holds small captures and says nothing about
+which thread runs the job.
 
-- On database destruction, `DBImpl::~DBImpl()` requests compaction stop via `CompactionController::RequestStop()`, waits for the active lane to drain through `background_work_finished_signal_`, and calls `ControllerWaitQuiescent()` to confirm the lane is idle before joining threads.
-- `TaskScope` governs short-lived async operations, not database-level background compaction. The compaction controller owns its own stop token and quiescence contract.
+| Parent | Wait | Effect on a CPU worker |
+| --- | --- | --- |
+| Ordinary function | `scope.Join()` | A worker of the target CPU pool claims queued children of this scope and waits for any already running elsewhere. |
+| Coroutine | `co_await scope.JoinAsync()` | A pending wait suspends the parent. The worker can return to its queue and execute children. |
 
-This replaces the legacy `Env::Schedule()` / `StartThread()` model, where background work had no structured lifetime guarantees, preventing orphaned compaction from outliving the database.
+Each CPU scope owns one reusable child slot and grows in blocks of 16.
+The same slot links into the scope and its current worker queue. Ordinary
+jobs stay in a deque. A child records the boundary between ordinary jobs
+where it was submitted, so normal pops and steals preserve queue order.
+Batch transfers update the owner and position under the queue and scope locks.
+
+A joining worker can take a child from the middle in constant time once
+it holds the current queue and scope locks. It retries if ownership changed.
+Both a normal pop and a direct claim move the job out, unlink the slot
+from both lists and make the slot reusable before running the job outside
+the locks. The executing worker destroys the callable after invocation.
+The scope keeps spare capacity until destruction. Large captures can
+still require heap storage.
+
+A synchronous join can run children on the parent's stack ahead of
+unrelated work even when every worker is joining. Release locks needed
+by children before joining. External callers and callers on another pool
+wait for completion. Cyclic dependencies and arbitrary blocking calls can
+still stall the pool. A scope destructor requests stop and joins, so await
+the children before leaving a coroutine's scope.
+
+Submit a batch before waiting. The last child publishes completion and
+detaches all registered waiters under the join mutex. It posts their
+continuations after unlocking. Another batch may start after the join
+completes. Cancellation and exceptions remain visible in the quarantine.
+See [coroutine usage](coroutine_api_design.md#waiting-for-a-taskscope) and
+the [cooperative join experiments](benchmarks/task-join-20261224/README.md).
+
+Database background compaction has a separate lifetime. During shutdown
+`DBImpl` requests stop through `CompactionController`, waits for the active
+lane to drain and calls `ControllerWaitQuiescent()` before joining threads.
 
 ---
 

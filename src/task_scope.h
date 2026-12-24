@@ -7,6 +7,7 @@
 #include <any>
 #include <atomic>
 #include <condition_variable>
+#include <coroutine>
 #include <cstddef>
 #include <exception>
 #include <functional>
@@ -415,7 +416,7 @@ namespace prism
 		template <typename Executor>
 		    requires(!std::is_same_v<std::decay_t<Executor>, ExecutorRef>)
 		explicit TaskScope(Executor& executor)
-		    : TaskScope(ExecutorRef(executor))
+		    : TaskScope(executor, StopToken{})
 		{
 		}
 		template <typename Executor>
@@ -423,11 +424,13 @@ namespace prism
 		TaskScope(Executor& executor, StopToken parent_token)
 		    : TaskScope(ExecutorRef(executor), std::move(parent_token))
 		{
+			if constexpr (requires { executor.DefaultResumePool(); })
+				resume_pool_ = executor.DefaultResumePool();
 		}
 		template <typename Executor>
 		    requires(!std::is_same_v<std::decay_t<Executor>, ExecutorRef>)
 		TaskScope(Executor& executor, StopSource& parent_source)
-		    : TaskScope(ExecutorRef(executor), parent_source.Token())
+		    : TaskScope(executor, parent_source.Token())
 		{
 		}
 		~TaskScope();
@@ -440,7 +443,31 @@ namespace prism
 		void RequestStop() noexcept;
 		bool StopRequested() const noexcept;
 		StopToken GetStopToken() const;
+		// A worker on the target CPU pool can run pending children here.
 		void Join();
+
+		class JoinAwaiter
+		{
+		public:
+			explicit JoinAwaiter(TaskScope& scope) noexcept : scope_(scope) {}
+			JoinAwaiter(const JoinAwaiter&) = delete;
+			JoinAwaiter& operator=(const JoinAwaiter&) = delete;
+
+			bool await_ready() const noexcept;
+			void await_suspend(std::coroutine_handle<> handle);
+			void await_resume() const noexcept {}
+
+		private:
+			TaskScope& scope_;
+			// Only the frame owns the handle. Abandoning a suspended wait
+			// invalidates both registered and already queued callbacks.
+			std::shared_ptr<std::coroutine_handle<>> pending_;
+		};
+
+		// Submit the batch before joining. Keep executors alive through
+		// resumption and serialize frame destruction with active resumes.
+		[[nodiscard]] JoinAwaiter JoinAsync() noexcept { return JoinAwaiter(*this); }
+
 		std::size_t InFlight() const noexcept;
 		Quarantine& QuarantineSink() noexcept;
 		const Quarantine& QuarantineSink() const noexcept;
@@ -448,10 +475,8 @@ namespace prism
 		template <typename Fn>
 		void Submit(Fn&& fn)
 		{
-			BeginChild();
 			StopToken token = GetStopToken();
-			auto job = std::make_shared<std::move_only_function<void()>>(
-			    [this, token = std::move(token), fn = std::forward<Fn>(fn)]() mutable {
+			SubmitChild([this, token = std::move(token), fn = std::forward<Fn>(fn)]() mutable {
 				if (token.StopRequested())
 				{
 #ifdef PRISM_RUNTIME_METRICS
@@ -473,7 +498,6 @@ namespace prism
 
 				FinishChild();
 			});
-			executor_.Submit([job = std::move(job)]() mutable { (*job)(); });
 		}
 
 		template <typename Work, typename Apply>
@@ -483,10 +507,8 @@ namespace prism
 			auto state = std::make_shared<OperationState<Result>>(
 			    GetStopToken(), *quarantine_, std::forward<Apply>(apply));
 
-			BeginChild();
 			StopToken token = GetStopToken();
-			auto job = std::make_shared<std::move_only_function<void()>>(
-			    [this, token = std::move(token), state, work = std::forward<Work>(work)]() mutable {
+			SubmitChild([this, token = std::move(token), state, work = std::forward<Work>(work)]() mutable {
 				if (!state->TryStart())
 				{
 					FinishChild();
@@ -512,22 +534,33 @@ namespace prism
 
 				FinishChild();
 			});
-			executor_.Submit([job = std::move(job)]() mutable { (*job)(); });
 
 			return state;
 		}
 
 	private:
-		void BeginChild();
+		struct JoinWaiter
+		{
+			std::weak_ptr<std::coroutine_handle<>> pending;
+			CpuThreadPool* pool;
+			CpuThreadPool::Context context;
+			ExecutorRef executor;
+
+			void Post() const;
+		};
+
+		void SubmitChild(InlineJob job);
 		void FinishChild() noexcept;
 
 		ExecutorRef executor_;
+		CpuThreadPool* resume_pool_ = nullptr;
 		StopSource stop_source_;
-		StopToken parent_token_;
+		StopToken token_;
 		std::shared_ptr<Quarantine> quarantine_;
 		std::atomic<std::size_t> in_flight_{ 0 };
-		mutable std::mutex join_mutex_;
+		detail::ChildGroup children_;
 		std::condition_variable join_cv_;
+		std::vector<JoinWaiter> waiters_;
 	};
 
 } // namespace prism

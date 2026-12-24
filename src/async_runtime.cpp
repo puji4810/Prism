@@ -12,6 +12,7 @@ namespace prism
 	namespace
 	{
 		thread_local const BlockingExecutor* tls_blocking_executor = nullptr;
+		thread_local const SerialExecutor* tls_serial_executor = nullptr;
 		thread_local std::size_t tls_blocking_worker_index = 0;
 
 #ifndef PRISM_RUNTIME_METRICS
@@ -64,12 +65,19 @@ namespace prism
 		}
 #endif
 
+		constexpr std::size_t kDedicatedWorkers = 3; // Write, compaction and serial file.
+
+		bool UseFlushWorker(const AsyncRuntimeOptions& options)
+		{
+			return options.enable_parallel_flush && (options.max_lane_threads == 0 || options.max_lane_threads >= kDedicatedWorkers + 2);
+		}
+
 		std::size_t BlockingIoThreads(const AsyncRuntimeOptions& options)
 		{
-			constexpr std::size_t dedicated = 3; // Write, compaction and serial file.
 			const auto requested = std::max<std::size_t>(1, options.blocking_io_threads);
 			if (options.max_lane_threads == 0)
 				return requested;
+			const auto dedicated = kDedicatedWorkers + UseFlushWorker(options);
 			const auto budget = std::max(options.max_lane_threads, dedicated + 1);
 			return std::min(requested, budget - dedicated);
 		}
@@ -91,8 +99,10 @@ namespace prism
 		}
 	}
 
-	BlockingExecutor::BlockingExecutor(std::size_t thread_count, BlockingExecutorRole role, BlockingExecutorOptions options)
-	    : role_(role)
+	BlockingExecutor::BlockingExecutor(
+	    std::size_t thread_count, BlockingExecutorRole role, BlockingExecutorOptions options, CpuThreadPool* resume_pool)
+	    : resume_pool_(resume_pool)
+	    , role_(role)
 	    , options_(options)
 	{
 		const std::size_t actual_threads = std::max<std::size_t>(thread_count, 1);
@@ -168,8 +178,7 @@ namespace prism
 		auto submit_time = std::chrono::steady_clock::now();
 		Job instrumented = [role = role_, submit_time, work = std::move(work)]() mutable {
 			auto exec_start = std::chrono::steady_clock::now();
-			auto wait_us
-			    = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(exec_start - submit_time).count());
+			auto wait_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(exec_start - submit_time).count());
 			work();
 			auto exec_end = std::chrono::steady_clock::now();
 			auto exec_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(exec_end - exec_start).count());
@@ -210,7 +219,7 @@ namespace prism
 		for (std::size_t offset = 1; offset < shards_.size(); ++offset)
 		{
 			auto& peer = *shards_[(source_index + offset) % shards_.size()];
-			if (!peer.waiting_.load(std::memory_order_relaxed))
+			if (!peer.IsWaitingHint())
 			{
 				continue;
 			}
@@ -219,12 +228,12 @@ namespace prism
 			{
 				return;
 			}
-			if (!peer.waiting_.load(std::memory_order_relaxed) || !peer.queue_.empty())
+			if (!peer.IsWaitingLocked() || !peer.queue_.empty())
 			{
 				continue;
 			}
-			peer.TakeBatchFrom(source, kMaxStealBatch, [](Job&) {});
-			peer.NotifyWaiting([this] { idle_workers_.fetch_sub(1, std::memory_order_relaxed); });
+			peer.TakeBatchFrom(source, kMaxStealBatch, [](Job&) { });
+			peer.WakeIfWaitingLocked([this] { idle_workers_.fetch_sub(1, std::memory_order_relaxed); });
 			return; // One useful wake per batch, never a broadcast.
 		}
 	}
@@ -276,8 +285,8 @@ namespace prism
 			{
 				continue;
 			}
-			self_shard.TakeBatchFrom(victim, kMaxStealBatch, [](Job&) {});
-			self_shard.NotifyWaiting([this] { idle_workers_.fetch_sub(1, std::memory_order_relaxed); });
+			self_shard.TakeBatchFrom(victim, kMaxStealBatch, [](Job&) { });
+			self_shard.WakeIfWaitingLocked([this] { idle_workers_.fetch_sub(1, std::memory_order_relaxed); });
 #ifdef PRISM_RUNTIME_METRICS
 			switch (role_)
 			{
@@ -299,7 +308,7 @@ namespace prism
 		for (auto& shard : shards_)
 		{
 			std::lock_guard lock(shard->mutex_);
-			shard->NotifyWaiting([this] { idle_workers_.fetch_sub(1, std::memory_order_relaxed); });
+			shard->WakeIfWaitingLocked([this] { idle_workers_.fetch_sub(1, std::memory_order_relaxed); });
 		}
 	}
 
@@ -349,10 +358,10 @@ namespace prism
 				{
 					break;
 				}
-				shard.MarkWaiting([this] { idle_workers_.fetch_add(1, std::memory_order_relaxed); });
+				shard.RegisterWaitLocked([this] { idle_workers_.fetch_add(1, std::memory_order_relaxed); });
 			}
 			TrySteal(worker_index, rng_state, true);
-			// Even a successful steal supplies a token through NotifyWaiting.
+			// Even a successful steal supplies a token through WakeIfWaitingLocked.
 			// Consume exactly one before processing jobs or registering sleep
 			// again. While any peer is not registered for sleep, rescan on the
 			// busy cadence: a worker blocked inside a job cannot drain its own
@@ -390,8 +399,10 @@ namespace prism
 		tls_blocking_worker_index = 0;
 	}
 
-	SerialExecutor::SerialExecutor()
-	    : worker_([this] { WorkerLoop(); })
+	SerialExecutor::SerialExecutor(CpuThreadPool* resume_pool, std::chrono::microseconds spin_budget)
+	    : resume_pool_(resume_pool)
+	    , spin_budget_(spin_budget)
+	    , worker_([this] { WorkerLoop(); })
 	{
 	}
 
@@ -400,80 +411,148 @@ namespace prism
 		{
 			std::lock_guard lock(mutex_);
 			stopping_ = true;
+			polling_.store(false, std::memory_order_relaxed);
 		}
 		cv_.notify_all();
 	}
 
 	void SerialExecutor::Submit(Job work)
 	{
+		bool wake;
 		{
 			std::lock_guard lock(mutex_);
+			wake = sleeping_ && queue_.empty();
 			queue_.push_back(std::move(work));
+			polling_.store(false, std::memory_order_relaxed);
 		}
-		cv_.notify_one();
+		if (wake)
+			cv_.notify_one();
+	}
+
+	void SerialExecutor::SubmitAfter(std::chrono::microseconds delay, Job work)
+	{
+		const auto due = std::chrono::steady_clock::now() + delay;
+		bool wake;
+		{
+			std::lock_guard lock(mutex_);
+			wake = sleeping_ && (timers_.empty() || due < timers_.begin()->first);
+			timers_.emplace(due, std::move(work));
+			polling_.store(false, std::memory_order_relaxed);
+		}
+		if (wake)
+			cv_.notify_one();
+	}
+
+	void SerialExecutor::WaitForFollowup(std::unique_lock<std::mutex>& lock)
+	{
+		if (spin_budget_.count() <= 0 || stopping_ || !queue_.empty() || !timers_.empty())
+			return;
+
+		// Avoid competing for CPU with a saturated continuation pool.
+		if (resume_pool_ && !resume_pool_->HasIdleWorkers())
+			return;
+
+		// Only after completing work, never on an idle timeout. A producer
+		// ends the poll early. The mutex still publishes the job and protects
+		// the final queue check and sleep registration against lost wakeups.
+		polling_.store(true, std::memory_order_relaxed);
+		lock.unlock();
+		const auto start = std::chrono::steady_clock::now();
+		while (polling_.load(std::memory_order_relaxed) && std::chrono::steady_clock::now() - start < spin_budget_)
+		{
+#if defined(__x86_64__) || defined(__i386__)
+			__builtin_ia32_pause();
+#endif
+		}
+		lock.lock();
+		polling_.store(false, std::memory_order_relaxed);
 	}
 
 	bool SerialExecutor::Empty() const
 	{
 		std::lock_guard lock(mutex_);
-		return queue_.empty();
+		return queue_.empty() && timers_.empty();
 	}
 
 	bool SerialExecutor::Done() const
 	{
 		std::lock_guard lock(mutex_);
-		return queue_.empty() && !running_;
+		return queue_.empty() && timers_.empty() && !running_;
 	}
 
-	bool SerialExecutor::IsCurrentWorker() const noexcept { return worker_.joinable() && worker_.get_id() == std::this_thread::get_id(); }
+	bool SerialExecutor::IsCurrentWorker() const noexcept { return tls_serial_executor == this; }
 
 	void SerialExecutor::WorkerLoop()
 	{
+		tls_serial_executor = this;
+		std::unique_lock lock(mutex_);
 		while (true)
 		{
 			Job job;
+			for (;;)
 			{
-				std::unique_lock lock(mutex_);
-				cv_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
-				if (stopping_ && queue_.empty())
+				// Due retries must make progress even with a busy immediate queue.
+				if (!timers_.empty() && (stopping_ || timers_.begin()->first <= std::chrono::steady_clock::now()))
 				{
+					auto first = timers_.begin();
+					job = std::move(first->second);
+					timers_.erase(first);
+					break;
+				}
+				if (!queue_.empty())
+				{
+					job = std::move(queue_.front());
+					queue_.pop_front();
+					break;
+				}
+				if (stopping_)
+				{
+					tls_serial_executor = nullptr;
 					return;
 				}
-				job = std::move(queue_.front());
-				queue_.pop_front();
-				running_ = true;
+				sleeping_ = true;
+				if (timers_.empty())
+					cv_.wait(lock);
+				else
+					cv_.wait_until(lock, timers_.begin()->first);
+				sleeping_ = false;
 			}
-
+			running_ = true;
+			lock.unlock();
 			try
 			{
 				job();
+				job = { }; // Destroy captures before the next wait and outside the lock.
 			}
 			catch (...)
 			{
 				std::terminate();
 			}
-
-			{
-				std::lock_guard lock(mutex_);
-				running_ = false;
-			}
+			lock.lock();
+			running_ = false;
+			WaitForFollowup(lock);
 		}
 	}
 
 	AsyncRuntime::AsyncRuntime(CpuThreadPool& cpu_pool, AsyncRuntimeOptions options)
 	    : cpu_executor_(cpu_pool)
-	    , db_write_executor_()
-	    , blocking_io_executor_(BlockingIoThreads(options), BlockingExecutorRole::kBlockingIo)
+	    , db_write_executor_(&cpu_pool, options.write_spin_budget)
+	    , blocking_io_executor_(BlockingIoThreads(options), BlockingExecutorRole::kBlockingIo, { }, &cpu_pool)
 	    , io_dispatcher_(blocking_io_executor_)
-	    , compaction_executor_(1, BlockingExecutorRole::kCompaction, BlockingExecutorOptions{ .enable_stealing = false })
-	    , serial_file_executor_()
+	    , compaction_executor_(1, BlockingExecutorRole::kCompaction, BlockingExecutorOptions{ .enable_stealing = false }, &cpu_pool)
+	    , flush_executor_(UseFlushWorker(options) ? std::make_unique<BlockingExecutor>(1, BlockingExecutorRole::kGeneric,
+	                                                    BlockingExecutorOptions{ .enable_stealing = false }, &cpu_pool)
+	                                              : nullptr)
+	    , serial_file_executor_(&cpu_pool)
 	{
 	}
 
+	bool AsyncRuntime::IsDedicatedWorker() noexcept { return tls_blocking_executor != nullptr || tls_serial_executor != nullptr; }
+
 	bool AsyncRuntime::IsCurrentWorker() const noexcept
 	{
-		return db_write_executor_.IsCurrentWorker() || blocking_io_executor_.IsCurrentWorker()
-		    || compaction_executor_.IsCurrentWorker() || serial_file_executor_.IsCurrentWorker();
+		return db_write_executor_.IsCurrentWorker() || blocking_io_executor_.IsCurrentWorker() || compaction_executor_.IsCurrentWorker()
+		    || (flush_executor_ && flush_executor_->IsCurrentWorker()) || serial_file_executor_.IsCurrentWorker();
 	}
 
 } // namespace prism

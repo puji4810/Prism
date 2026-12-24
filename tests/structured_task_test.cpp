@@ -1,10 +1,17 @@
 #include "../src/async_runtime.h"
 #include "../src/task_scope.h"
+#include "coro_task.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <coroutine>
+#include <deque>
 #include <gtest/gtest.h>
+#include <latch>
+#include <optional>
 #include <semaphore>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -27,6 +34,29 @@ namespace
 		}
 		return pred();
 	}
+
+	struct ManualExecutor
+	{
+		std::deque<InlineJob> jobs;
+
+		bool run_inline = false;
+
+		void Submit(InlineJob job)
+		{
+			if (run_inline)
+				job();
+			else
+				jobs.push_back(std::move(job));
+		}
+
+		void RunOne()
+		{
+			ASSERT_FALSE(jobs.empty());
+			auto job = std::move(jobs.front());
+			jobs.pop_front();
+			job();
+		}
+	};
 
 	class InlineExecutor
 	{
@@ -54,7 +84,7 @@ TEST(StructuredTaskTest, SerialExecutorPreservesSubmissionOrder)
 	}
 
 	ASSERT_TRUE(WaitUntil([&done] { return done.load(std::memory_order_acquire) == 8; }));
-	EXPECT_TRUE(lane.Done());
+	EXPECT_TRUE(WaitUntil([&] { return lane.Done(); }));
 	EXPECT_EQ(observed, (std::vector<int>{ 0, 1, 2, 3, 4, 5, 6, 7 }));
 }
 
@@ -107,7 +137,8 @@ TEST(StructuredTaskTest, AsyncRuntimeConstructsAndDrainsResources)
 		ASSERT_TRUE(cpu_done.try_acquire_for(5s));
 		EXPECT_TRUE(runtime.BlockingIoExecutor().Empty());
 		EXPECT_TRUE(runtime.CompactionExecutor().Empty());
-		EXPECT_TRUE(runtime.SerialFileExecutor().Done());
+		// The callback signals before the serial worker clears its running flag.
+		EXPECT_TRUE(WaitUntil([&] { return runtime.SerialFileExecutor().Done(); }));
 	}
 }
 
@@ -151,6 +182,241 @@ TEST(StructuredTaskTest, TaskScopeSubmitsAndJoinsChildren)
 	ASSERT_TRUE(destroyed.try_acquire_for(5s));
 	destroy_thread.join();
 	EXPECT_TRUE(destroy_done.load(std::memory_order_acquire));
+}
+
+TEST(StructuredTaskTest, WorkerJoinsChildrenOnItsOwnPool)
+{
+	std::binary_semaphore joined(0);
+	std::atomic<int> completed{ 0 };
+	CpuThreadPool pool(2);
+
+	pool.Submit([&] {
+		TaskScope scope(pool);
+		for (int i = 0; i < 8; ++i)
+			scope.Submit([&] { completed.fetch_add(1, std::memory_order_relaxed); });
+		scope.Join();
+		joined.release();
+	});
+
+	ASSERT_TRUE(joined.try_acquire_for(5s));
+	EXPECT_EQ(completed.load(std::memory_order_relaxed), 8);
+}
+
+TEST(StructuredTaskTest, JoinAsyncFreesEveryWorkerForItsQueuedChildren)
+{
+	constexpr int workers = 4;
+	std::array<std::optional<tests::Task<void>>, workers> parents;
+	std::latch submitted(workers);
+	std::latch suspended(workers);
+	std::atomic<int> completed{ 0 };
+	CpuThreadPool pool(workers);
+
+	auto parent = [&]() -> tests::Task<void> {
+		TaskScope scope(pool);
+		scope.Submit([&] { ++completed; });
+		submitted.arrive_and_wait();
+		co_await scope.JoinAsync();
+		EXPECT_EQ(scope.InFlight(), 0);
+		EXPECT_EQ(CpuThreadPool::Current(), &pool);
+	};
+
+	for (auto& task : parents)
+	{
+		pool.Submit([&] {
+			task.emplace(parent());
+			// Keep every worker occupied until all four awaits have returned
+			// to their callers. No worker can run a child before this point.
+			suspended.arrive_and_wait();
+		});
+	}
+
+	ASSERT_TRUE(WaitUntil([&] { return suspended.try_wait(); }));
+	for (auto& task : parents)
+		ASSERT_TRUE(task->SyncWaitFor(5s));
+	EXPECT_EQ(completed.load(), workers);
+}
+
+TEST(StructuredTaskTest, JoinAsyncPublishesResultsToAllWaitersAndAllowsReuse)
+{
+	ManualExecutor executor;
+	TaskScope scope(executor);
+	int result = 0;
+	int resumed = 0;
+	auto wait = [&]() -> tests::Task<void> {
+		co_await scope.JoinAsync();
+		EXPECT_EQ(result, 42);
+		EXPECT_EQ(scope.QuarantineSink().Count(Quarantine::EntryKind::kException), 1);
+		++resumed;
+	};
+
+	auto operation = scope.SubmitOperation([] { return 42; }, [&](int value) { result = value; });
+	scope.Submit([] { throw std::runtime_error("child"); });
+	auto first = wait();
+	auto second = wait();
+	executor.RunOne();
+	EXPECT_TRUE(operation->WasApplied());
+	EXPECT_EQ(executor.jobs.size(), 1);
+	executor.RunOne();
+	scope.Join();
+	EXPECT_EQ(resumed, 0);
+	ASSERT_EQ(executor.jobs.size(), 2);
+	executor.RunOne();
+	executor.RunOne();
+	EXPECT_EQ(resumed, 2);
+
+	auto ready = wait();
+	EXPECT_EQ(resumed, 3);
+	scope.Submit([&] { FAIL() << "cancelled child ran"; });
+	auto cancelled = wait();
+	scope.RequestStop();
+	executor.RunOne();
+	EXPECT_EQ(scope.QuarantineSink().Count(Quarantine::EntryKind::kCancelled), 1);
+	executor.RunOne();
+	EXPECT_EQ(resumed, 4);
+	EXPECT_TRUE(executor.jobs.empty());
+}
+
+TEST(StructuredTaskTest, DestroyedJoinAsyncWaitersAreSkippedBeforeAndAfterPosting)
+{
+	ManualExecutor executor;
+	TaskScope scope(executor);
+	scope.Submit([] { });
+	auto wait = [&]() -> tests::Task<void> {
+		co_await scope.JoinAsync();
+		ADD_FAILURE() << "resumed an abandoned wait";
+	};
+
+	{
+		auto abandoned = wait();
+	}
+	{
+		auto queued = wait();
+		executor.RunOne();
+		ASSERT_EQ(executor.jobs.size(), 1);
+	}
+	executor.RunOne();
+	EXPECT_TRUE(executor.jobs.empty());
+	EXPECT_EQ(scope.InFlight(), 0);
+}
+
+TEST(StructuredTaskTest, JoinAsyncRechecksCompletionDuringRegistration)
+{
+	ManualExecutor executor;
+	TaskScope scope(executor);
+	scope.Submit([] { });
+	auto waiter = scope.JoinAsync();
+	EXPECT_FALSE(waiter.await_ready());
+	executor.RunOne();
+	waiter.await_suspend(std::noop_coroutine());
+	ASSERT_EQ(executor.jobs.size(), 1);
+	executor.RunOne();
+	EXPECT_TRUE(executor.jobs.empty());
+}
+
+TEST(StructuredTaskTest, InlineResumeMayDestroyScopeWithAnotherWaiter)
+{
+	ManualExecutor executor;
+	auto scope = std::make_unique<TaskScope>(executor);
+	scope->Submit([] { });
+	int resumed = 0;
+	auto parent = [&]() -> tests::Task<void> {
+		co_await scope->JoinAsync();
+		scope.reset();
+		++resumed;
+	};
+
+	auto first = parent();
+	auto second = parent();
+	executor.run_inline = true;
+	executor.RunOne();
+	EXPECT_FALSE(scope);
+	EXPECT_EQ(resumed, 2);
+}
+
+TEST(StructuredTaskTest, JoinAsyncReturnsToCallingPoolAfterForeignCompletion)
+{
+	ManualExecutor executor;
+	TaskScope scope(executor);
+	int value = 0;
+	scope.Submit([&] { value = 42; });
+	std::optional<tests::Task<void>> task;
+	std::binary_semaphore registered(0);
+	CpuThreadPool pool(2);
+	auto parent = [&]() -> tests::Task<void> {
+		co_await scope.JoinAsync();
+		EXPECT_EQ(CpuThreadPool::Current(), &pool);
+		EXPECT_EQ(value, 42);
+	};
+
+	pool.Submit([&] {
+		task.emplace(parent());
+		registered.release();
+	});
+	ASSERT_TRUE(registered.try_acquire_for(5s));
+	executor.RunOne();
+	EXPECT_TRUE(executor.jobs.empty());
+	EXPECT_TRUE(task->SyncWaitFor(5s));
+}
+
+TEST(StructuredTaskTest, JoinAsyncUsesRuntimeCpuForExternalCaller)
+{
+	CpuThreadPool pool(2);
+	AsyncRuntime runtime(pool);
+	std::binary_semaphore release(0);
+	TaskScope scope(runtime.BlockingIoExecutor());
+	scope.Submit([&] { release.acquire(); });
+	auto parent = [&]() -> tests::Task<void> {
+		co_await scope.JoinAsync();
+		EXPECT_EQ(CpuThreadPool::Current(), &pool);
+	};
+	auto task = parent();
+	release.release();
+	EXPECT_TRUE(task.SyncWaitFor(5s));
+}
+
+TEST(StructuredTaskTest, ReadyJoinAsyncYieldsToQueuedWorkOnBudgetExhaustion)
+{
+	std::binary_semaphore held(0), release(0), started(0);
+	std::atomic<int> progress{ 0 }, observed{ -1 };
+	std::optional<tests::Task<void>> task;
+	CpuThreadPool pool(2);
+	pool.Submit([&] {
+		held.release();
+		release.acquire();
+	});
+	held.acquire();
+
+	auto parent = [&]() -> tests::Task<void> {
+		TaskScope scope(pool);
+		pool.Submit([&] { observed.store(progress.load()); });
+		for (std::size_t i = 0; i < 2 * CpuThreadPool::kInlineBudget; ++i)
+		{
+			co_await scope.JoinAsync();
+			++progress;
+		}
+	};
+	pool.Submit([&] {
+		task.emplace(parent());
+		started.release();
+	});
+
+	started.acquire();
+	EXPECT_TRUE(task->SyncWaitFor(5s));
+	EXPECT_GT(observed.load(), 0);
+	EXPECT_LE(observed.load(), static_cast<int>(CpuThreadPool::kInlineBudget));
+	release.release();
+}
+
+TEST(StructuredTaskTest, RejectedChildDoesNotLeaveOutstandingWork)
+{
+	struct RejectingExecutor
+	{
+		void Submit(InlineJob) { throw std::runtime_error("rejected"); }
+	} executor;
+	TaskScope scope(executor);
+	EXPECT_THROW(scope.Submit([] { }), std::runtime_error);
+	EXPECT_THROW(scope.SubmitOperation([] { return 1; }, [](int) { }), std::runtime_error);
+	EXPECT_EQ(scope.InFlight(), 0);
 }
 
 TEST(StructuredTaskTest, NestedScopesObserveParentStopPropagation)

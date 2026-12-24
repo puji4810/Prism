@@ -94,11 +94,7 @@ namespace
 		auto submit = [&](std::size_t p) {
 			for (std::size_t i = 0; i < tasks; ++i)
 			{
-				auto job = [&, p] { completed[p].count.fetch_add(1, std::memory_order_release); };
-				if (mode == "priority")
-					scheduler.SubmitWithPriority(std::move(job), 1 + i % 8);
-				else
-					scheduler.Submit(std::move(job));
+				scheduler.Submit([&, p] { completed[p].count.fetch_add(1, std::memory_order_release); });
 			}
 		};
 		for (std::size_t p = 0; p < producers; ++p)
@@ -137,7 +133,7 @@ namespace
 	}
 }
 
-// Positional arguments: external|local|priority|steal|fanout workers producers tasks-per-producer rounds [work].
+// Positional arguments: external|local|steal|fanout workers producers tasks-per-producer rounds [work].
 // Use a release build with runtime_metrics disabled for timing.
 int main(int argc, char** argv)
 {
@@ -147,11 +143,11 @@ int main(int argc, char** argv)
 	const auto tasks = argc > 4 ? std::strtoul(argv[4], nullptr, 10) : 100000;
 	const auto rounds = argc > 5 ? std::strtoul(argv[5], nullptr, 10) : 5;
 	const auto work = argc > 6 ? std::strtoul(argv[6], nullptr, 10) : 10000;
-	if ((mode != "external" && mode != "local" && mode != "priority" && mode != "steal" && mode != "fanout") || !workers || !producers
-	    || !tasks || !rounds || (mode == "steal" && (workers != 2 || producers != 1)) || (mode == "fanout" && producers != 1))
+	if ((mode != "external" && mode != "local" && mode != "steal" && mode != "fanout") || !workers || !producers || !tasks || !rounds
+	    || (mode == "steal" && (workers != 2 || producers != 1)) || (mode == "fanout" && producers != 1))
 	{
 		std::fprintf(stderr,
-		    "usage: scheduler_bench external|local|priority|steal|fanout workers producers tasks-per-producer rounds [work]\n"
+		    "usage: scheduler_bench external|local|steal|fanout workers producers tasks-per-producer rounds [work]\n"
 		    "steal requires workers=2 producers=1; fanout requires producers=1\n");
 		return 1;
 	}

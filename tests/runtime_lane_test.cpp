@@ -8,6 +8,7 @@
 
 #include "db_impl.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -185,13 +186,7 @@ namespace prism::tests
 	// ===========================================================================
 	// Test 3: Compaction Single-Flight Preservation
 	//
-	// Verifies that after the lane split, the CompactionController still prevents
-	// duplicate compaction submissions — only one background compaction may be
-	// queued or running at any time.
-	//
-	// Uses the same DBImpl-based pattern as shutdown_quiescence_test to exercise
-	// the real CompactionController::TrySubmitLocked / lane_active_ path.
-	// ===========================================================================
+	// Default runtimes still use one shared worker for both kinds of work.
 	TEST(RuntimeLaneTest, CompactionRemainsSingleFlight)
 	{
 		std::error_code ec;
@@ -280,94 +275,164 @@ namespace prism::tests
 		    << "compaction-lane work produced wrong result — possible lost wakeup or double-execution";
 	}
 
-// Regression: a worker that was never notified must still reach the idle
-// rescan loop. The lone child stays below the share threshold, so only a
-// peer rescan can move it off the blocked owner's queue — previously a
-// never-woken peer blocked on its initial acquire forever.
-TEST(RuntimeLaneTest, BlockingFreshPoolNeverWokenPeerRescuesStrandedChild)
-{
-	std::binary_semaphore owner_blocked(0), release_owner(0), child_done(0);
-	BlockingExecutor executor(4);
-	executor.Submit([&] {
-		executor.Submit([&] { child_done.release(); });
-		owner_blocked.release();
-		release_owner.acquire();
-	});
-	ASSERT_TRUE(owner_blocked.try_acquire_for(5s));
-	// The owner cannot drain its own shard while blocked inside the job.
-	const bool rescued = child_done.try_acquire_for(2s);
-	release_owner.release(); // Unblock the owner even on failure, so a broken rescan fails rather than hangs.
-	EXPECT_TRUE(rescued) << "child stayed queued behind the blocked owner — a never-woken peer never reached the rescan loop";
-}
-
-TEST(RuntimeLaneTest, BlockingFanoutWakesSleepingPeers)
-{
-	constexpr int kJobs = 1024;
-	std::atomic<int> completed{ 0 };
-	std::binary_semaphore release_owner(0);
-	BlockingExecutor executor(4);
-	executor.Submit([&] {
-		for (int i = 0; i < kJobs; ++i)
-			executor.Submit([&] { completed.fetch_add(1, std::memory_order_release); });
-		release_owner.acquire();
-	});
-	const bool drained = WaitUntil([&] { return completed.load(std::memory_order_acquire) == kJobs; }, 2s);
-	release_owner.release();
-	EXPECT_TRUE(drained);
-}
-
-// ===========================================================================
-// Test 5: Overall Lane Thread Budget
-// ===========================================================================
-TEST(RuntimeLaneTest, DefaultLaneCountIsUncappedWithoutBudget)
-{
-	CpuThreadPool scheduler(2);
-	AsyncRuntime runtime(scheduler);
-
-	EXPECT_EQ(runtime.LaneThreadCount(), 7);
-	EXPECT_EQ(runtime.BlockingIoExecutor().WorkerCount(), 4);
-	EXPECT_EQ(runtime.CompactionExecutor().WorkerCount(), 1);
-}
-
-TEST(RuntimeLaneTest, LaneThreadBudgetCapsBlockingIo)
-{
-	CpuThreadPool scheduler(2);
-	AsyncRuntimeOptions options;
-	options.max_lane_threads = 5;
-	AsyncRuntime runtime(scheduler, options);
-
-	EXPECT_EQ(runtime.LaneThreadCount(), 5);
-	EXPECT_EQ(runtime.BlockingIoExecutor().WorkerCount(), 2);
-	EXPECT_EQ(runtime.CompactionExecutor().WorkerCount(), 1);
-
-	for (auto* executor : { &runtime.BlockingIoExecutor(), &runtime.CompactionExecutor() })
+	// Regression: a worker that was never notified must still reach the idle
+	// rescan loop. The lone child stays below the share threshold, so only a
+	// peer rescan can move it off the blocked owner's queue — previously a
+	// never-woken peer blocked on its initial acquire forever.
+	TEST(RuntimeLaneTest, BlockingFreshPoolNeverWokenPeerRescuesStrandedChild)
 	{
-		std::binary_semaphore done(0);
-		executor->Submit([&done] { done.release(); });
-		EXPECT_TRUE(done.try_acquire_for(5s));
+		std::binary_semaphore owner_blocked(0), release_owner(0), child_done(0);
+		BlockingExecutor executor(4);
+		executor.Submit([&] {
+			executor.Submit([&] { child_done.release(); });
+			owner_blocked.release();
+			release_owner.acquire();
+		});
+		ASSERT_TRUE(owner_blocked.try_acquire_for(5s));
+		// The owner cannot drain its own shard while blocked inside the job.
+		const bool rescued = child_done.try_acquire_for(2s);
+		release_owner.release(); // Unblock the owner even on failure, so a broken rescan fails rather than hangs.
+		EXPECT_TRUE(rescued) << "child stayed queued behind the blocked owner — a never-woken peer never reached the rescan loop";
 	}
-}
 
-TEST(RuntimeLaneTest, LaneThreadBudgetBelowMinimumKeepsMinimumLanes)
-{
-	CpuThreadPool scheduler(2);
-	AsyncRuntimeOptions options;
-	options.max_lane_threads = 2;
-	AsyncRuntime runtime(scheduler, options);
+	TEST(RuntimeLaneTest, BlockingFanoutWakesSleepingPeers)
+	{
+		constexpr int kJobs = 1024;
+		std::atomic<int> completed{ 0 };
+		std::binary_semaphore release_owner(0);
+		BlockingExecutor executor(4);
+		executor.Submit([&] {
+			for (int i = 0; i < kJobs; ++i)
+				executor.Submit([&] { completed.fetch_add(1, std::memory_order_release); });
+			release_owner.acquire();
+		});
+		const bool drained = WaitUntil([&] { return completed.load(std::memory_order_acquire) == kJobs; }, 2s);
+		release_owner.release();
+		EXPECT_TRUE(drained);
+	}
 
-	EXPECT_EQ(runtime.LaneThreadCount(), 4);
-	EXPECT_EQ(runtime.BlockingIoExecutor().WorkerCount(), 1);
-}
+	// ===========================================================================
+	// Test 5: Overall Lane Thread Budget
+	// ===========================================================================
+	TEST(RuntimeLaneTest, DefaultLaneCountIsUncappedWithoutBudget)
+	{
+		CpuThreadPool scheduler(2);
+		AsyncRuntime runtime(scheduler);
 
-TEST(RuntimeLaneTest, LaneThreadBudgetNormalizesZeroIoWorkers)
-{
-	CpuThreadPool scheduler(2);
-	AsyncRuntimeOptions options;
-	options.blocking_io_threads = 0;
-	options.max_lane_threads = 8;
-	AsyncRuntime runtime(scheduler, options);
-	EXPECT_EQ(runtime.LaneThreadCount(), 4);
-	EXPECT_EQ(runtime.BlockingIoExecutor().WorkerCount(), 1);
-}
+		EXPECT_EQ(runtime.LaneThreadCount(), 7);
+		EXPECT_EQ(runtime.FlushExecutor(), nullptr);
+		EXPECT_EQ(runtime.BlockingIoExecutor().WorkerCount(), 4);
+		EXPECT_EQ(runtime.CompactionExecutor().WorkerCount(), 1);
+	}
+
+	TEST(RuntimeLaneTest, ParallelFlushReservesOneWorkerWithinTheLaneBudget)
+	{
+		CpuThreadPool pool(2);
+		for (const auto budget : { 0u, 2u, 4u, 5u, 7u })
+		{
+			SCOPED_TRACE(budget);
+			AsyncRuntime runtime(pool, { .max_lane_threads = budget, .enable_parallel_flush = true });
+			const bool separate = budget == 0 || budget >= 5;
+			EXPECT_EQ(runtime.LaneThreadCount(), budget == 0 ? 8u : std::max(4u, budget));
+			EXPECT_EQ(runtime.BlockingIoExecutor().WorkerCount(), budget == 0 ? 4u : budget > 5 ? budget - 4 : 1u);
+			ASSERT_EQ(runtime.FlushExecutor() != nullptr, separate);
+			if (!separate)
+				continue;
+			EXPECT_NE(runtime.FlushExecutor(), &runtime.CompactionExecutor());
+			EXPECT_NE(runtime.FlushExecutor(), &runtime.BlockingIoExecutor());
+			EXPECT_EQ(runtime.FlushExecutor()->WorkerCount(), 1u);
+			std::binary_semaphore done(0);
+			runtime.FlushExecutor()->Submit([&] {
+				EXPECT_TRUE(runtime.IsCurrentWorker());
+				EXPECT_TRUE(AsyncRuntime::IsDedicatedWorker());
+				EXPECT_FALSE(runtime.CompactionExecutor().IsCurrentWorker());
+				done.release();
+			});
+			done.acquire();
+		}
+	}
+
+	TEST(RuntimeLaneTest, LaneThreadBudgetCapsBlockingIo)
+	{
+		CpuThreadPool scheduler(2);
+		AsyncRuntimeOptions options;
+		options.max_lane_threads = 5;
+		AsyncRuntime runtime(scheduler, options);
+
+		EXPECT_EQ(runtime.LaneThreadCount(), 5);
+		EXPECT_EQ(runtime.BlockingIoExecutor().WorkerCount(), 2);
+		EXPECT_EQ(runtime.CompactionExecutor().WorkerCount(), 1);
+
+		for (auto* executor : { &runtime.BlockingIoExecutor(), &runtime.CompactionExecutor() })
+		{
+			std::binary_semaphore done(0);
+			executor->Submit([&done] { done.release(); });
+			EXPECT_TRUE(done.try_acquire_for(5s));
+		}
+	}
+
+	TEST(RuntimeLaneTest, LaneThreadBudgetBelowMinimumKeepsMinimumLanes)
+	{
+		CpuThreadPool scheduler(2);
+		AsyncRuntimeOptions options;
+		options.max_lane_threads = 2;
+		AsyncRuntime runtime(scheduler, options);
+
+		EXPECT_EQ(runtime.LaneThreadCount(), 4);
+		EXPECT_EQ(runtime.BlockingIoExecutor().WorkerCount(), 1);
+	}
+
+	TEST(RuntimeLaneTest, LaneThreadBudgetNormalizesZeroIoWorkers)
+	{
+		CpuThreadPool scheduler(2);
+		AsyncRuntimeOptions options;
+		options.blocking_io_threads = 0;
+		options.max_lane_threads = 8;
+		AsyncRuntime runtime(scheduler, options);
+		EXPECT_EQ(runtime.LaneThreadCount(), 4);
+		EXPECT_EQ(runtime.BlockingIoExecutor().WorkerCount(), 1);
+	}
+
+	TEST(RuntimeLaneTest, SerialTimersWakeForEarlierDeadlinesAndDrainOnStop)
+	{
+		std::binary_semaphore immediate(0), earlier(0);
+		int drained = 0;
+		{
+			SerialExecutor executor;
+			executor.SubmitAfter(1h, [&] { ++drained; });
+			EXPECT_FALSE(executor.Empty());
+			EXPECT_FALSE(executor.Done());
+			executor.Submit([&] { immediate.release(); });
+			EXPECT_TRUE(immediate.try_acquire_for(2s));
+			const auto start = std::chrono::steady_clock::now();
+			executor.SubmitAfter(2ms, [&] { earlier.release(); });
+			EXPECT_TRUE(earlier.try_acquire_for(2s));
+			EXPECT_GE(std::chrono::steady_clock::now() - start, 2ms);
+		}
+		EXPECT_EQ(drained, 1);
+	}
+
+	TEST(RuntimeLaneTest, WriteLaneAcceptsWorkAcrossPollAndSleepTransitions)
+	{
+		for (auto budget : { 0us, 5us })
+		{
+			std::binary_semaphore done(0);
+			CpuThreadPool cpu(2);
+			AsyncRuntime runtime(cpu, { .write_spin_budget = budget });
+			auto& writes = runtime.DbWriteExecutor();
+			for (int i = 0; i < 1024; ++i)
+			{
+				if (i % 32 == 0)
+					std::this_thread::sleep_for(50us);
+				writes.Submit([&] {
+					EXPECT_TRUE(writes.IsCurrentWorker());
+					done.release();
+				});
+				ASSERT_TRUE(done.try_acquire_for(2s));
+			}
+			writes.SubmitAfter(1ms, [&] { done.release(); });
+			EXPECT_TRUE(done.try_acquire_for(2s));
+		}
+	}
 
 } // namespace prism::tests

@@ -200,80 +200,36 @@ TEST(SchedulerPendingRegressionTest, WorkerReregistersAfterDispatchedJob)
 // TEST 4: Worker stays dispatchable after draining a stolen batch to empty
 //
 // Forces one worker to steal multiple jobs from another, then verifies that
-// once the stolen batch drains to empty, queued priority work still runs.
+// once the stolen batch drains to empty, remote continuations still run.
 // ---------------------------------------------------------------------------
-TEST(SchedulerPendingRegressionTest, StolenBatchDrainReregistersWorkerForPriorityDispatch)
+TEST(SchedulerPendingRegressionTest, StolenBatchDrainAllowsContinuationProgress)
 {
+	constexpr int kStolenBatch = 3;
+	std::binary_semaphore queued(0), release_owner(0), continuation_done(0), final_job_done(0);
+	std::atomic<int> stolen_done{ 0 };
+	CpuThreadPool::Context owner;
 	CpuThreadPool scheduler(2);
 
-	std::atomic<int> victim_ctx_ready{ 0 };
-	std::atomic<int> hold_victim_worker{ 0 };
-	std::atomic<int> victim_worker_running{ 0 };
-	std::atomic<int> thief_worker_running{ 0 };
-	std::atomic<int> release_stolen_batch{ 0 };
-	std::atomic<int> stolen_done{ 0 };
-	std::atomic<int> priority_done{ 0 };
-	std::atomic<int> final_job_done{ 0 };
-
-	auto wait_until = [](auto&& pred, std::chrono::milliseconds timeout = 5s) {
-		auto start = std::chrono::steady_clock::now();
-		while (!pred())
-		{
-			if (std::chrono::steady_clock::now() - start > timeout)
-			{
-				return false;
-			}
-			std::this_thread::yield();
-		}
-		return true;
-	};
-
-	CpuThreadPool::Context victim_ctx;
-
-	scheduler.Submit([&scheduler, &victim_ctx, &victim_ctx_ready]() {
-		victim_ctx = scheduler.CaptureContext();
-		ASSERT_TRUE(victim_ctx.IsValid());
-		victim_ctx_ready.store(1, std::memory_order_release);
+	// Keep the owner occupied until its peer has stolen the entire batch
+	// and accepted a continuation from outside the pool.
+	scheduler.Submit([&] {
+		owner = scheduler.CaptureContext();
+		for (int i = 0; i < kStolenBatch; ++i)
+			scheduler.SubmitIn(owner, [&] { stolen_done.fetch_add(1, std::memory_order_release); });
+		queued.release();
+		release_owner.acquire();
 	});
 
-	ASSERT_TRUE(WaitFor(victim_ctx_ready, 1)) << "victim context capture stalled";
-	ASSERT_TRUE(victim_ctx.IsValid());
+	const bool drained = queued.try_acquire_for(5s) && WaitFor(stolen_done, kStolenBatch);
+	if (drained)
+		scheduler.SubmitContinuation(owner, [&] { continuation_done.release(); });
+	const bool resumed = drained && continuation_done.try_acquire_for(5s);
+	release_owner.release();
+	ASSERT_TRUE(drained) << "peer did not drain the blocked worker's queue";
+	ASSERT_TRUE(resumed) << "continuation stalled after the stolen batch drained";
 
-	scheduler.SubmitIn(victim_ctx, [&hold_victim_worker, &victim_worker_running]() {
-		victim_worker_running.store(1, std::memory_order_release);
-		while (hold_victim_worker.load(std::memory_order_acquire) == 0)
-		{
-			std::this_thread::yield();
-		}
-	});
-	ASSERT_TRUE(WaitFor(victim_worker_running, 1)) << "victim worker did not stay occupied";
-
-	constexpr int kStolenBatch = 3;
-	for (int i = 0; i < kStolenBatch; ++i)
-	{
-		scheduler.SubmitIn(victim_ctx, [&release_stolen_batch, &stolen_done, &thief_worker_running]() {
-			thief_worker_running.store(1, std::memory_order_release);
-			while (release_stolen_batch.load(std::memory_order_acquire) == 0)
-			{
-				std::this_thread::yield();
-			}
-			stolen_done.fetch_add(1, std::memory_order_release);
-		});
-	}
-
-	hold_victim_worker.store(1, std::memory_order_release);
-
-	scheduler.SubmitWithPriority([&priority_done]() { priority_done.fetch_add(1, std::memory_order_release); }, 1);
-
-	ASSERT_TRUE(WaitFor(thief_worker_running, 1, 5s)) << "expected thief worker to start executing stolen batch";
-
-	release_stolen_batch.store(1, std::memory_order_release);
-
-	ASSERT_TRUE(WaitFor(stolen_done, kStolenBatch, 5s)) << "stolen batch did not fully drain";
-	ASSERT_TRUE(WaitFor(priority_done, 1, 5s)) << "priority work stalled after stolen batch drained to idle";
-
-	scheduler.SubmitWithPriority([&final_job_done]() { final_job_done.fetch_add(1, std::memory_order_release); }, 2);
-	ASSERT_TRUE(WaitFor(final_job_done, 1, 5s)) << "scheduler did not remain dispatchable after regression scenario";
+	scheduler.Submit([&] { final_job_done.release(); });
+	ASSERT_TRUE(final_job_done.try_acquire_for(5s));
 }
 
 // ---------------------------------------------------------------------------
@@ -377,36 +333,24 @@ TEST(SchedulerPendingRegressionTest, ProgressiveBatchCyclesNoZombie)
 }
 
 // ---------------------------------------------------------------------------
-// TEST 8: Wakeup progress under mixed priority and delayed task flood
-//
-// Submit a mix of immediate tasks, priority tasks, and delayed tasks with
-// very short deadlines. Verify all tasks complete even when the lazy and
-// priority dispatchers compete for worker attention.
+// TEST 8: Immediate work and remote continuations both progress.
 // ---------------------------------------------------------------------------
-TEST(SchedulerPendingRegressionTest, MixedPriorityLazyWakeupProgress)
+TEST(SchedulerPendingRegressionTest, MixedSubmitAndContinuationWakeupProgress)
 {
-	CpuThreadPool scheduler(2);
-
 	std::atomic<int> counter{ 0 };
+	CpuThreadPool scheduler(2);
 	constexpr int kImmediate = 200;
-	constexpr int kPriority = 200;
-	constexpr int kDelayed = 200;
+	constexpr int kContinuations = 200;
 
 	for (int i = 0; i < kImmediate; ++i)
 	{
 		scheduler.Submit([&counter]() { counter.fetch_add(1, std::memory_order_relaxed); });
 	}
-	for (int i = 0; i < kPriority; ++i)
+	for (int i = 0; i < kContinuations; ++i)
 	{
-		scheduler.SubmitWithPriority(
-		    [&counter]() { counter.fetch_add(1, std::memory_order_relaxed); }, static_cast<std::size_t>(i % 5 + 1));
+		scheduler.SubmitContinuation({ }, [&counter]() { counter.fetch_add(1, std::memory_order_relaxed); });
 	}
-	auto past = std::chrono::steady_clock::now() - 1s;
-	for (int i = 0; i < kDelayed; ++i)
-	{
-		scheduler.SubmitAfter(past, [&counter]() { counter.fetch_add(1, std::memory_order_relaxed); });
-	}
-
-	const int expected = kImmediate + kPriority + kDelayed;
-	ASSERT_TRUE(WaitFor(counter, expected, 15s)) << "Mixed priority/lazy wakeup: " << counter.load() << "/" << expected << " completed";
+	const int expected = kImmediate + kContinuations;
+	ASSERT_TRUE(WaitFor(counter, expected, 15s))
+	    << "Mixed submit/continuation wakeup: " << counter.load() << "/" << expected << " completed";
 }

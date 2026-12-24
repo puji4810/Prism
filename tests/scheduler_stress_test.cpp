@@ -17,7 +17,7 @@ TEST(SchedulerStressTest, HighConcurrency)
 
 	for (int i = 0; i < kNumTasks; ++i)
 	{
-		scheduler.SubmitWithPriority([counter]() { counter->fetch_add(1, std::memory_order_relaxed); }, i % 10);
+		scheduler.Submit([counter]() { counter->fetch_add(1, std::memory_order_relaxed); });
 	}
 
 	// Poll with bounded timeout instead of sleep_for
@@ -73,7 +73,7 @@ TEST(SchedulerStressTest, MixedWorkload)
 
 	for (int i = 0; i < kNumTasks; ++i)
 	{
-		scheduler.SubmitWithPriority([immediate]() { immediate->fetch_add(1, std::memory_order_relaxed); }, i % 5);
+		scheduler.SubmitContinuation({ }, [immediate]() { immediate->fetch_add(1, std::memory_order_relaxed); });
 
 		scheduler.Submit([&scheduler, affinity]() {
 			auto ctx = scheduler.CaptureContext();
@@ -126,7 +126,7 @@ TEST(SchedulerStressTest, MixedAffinityAndStolenWorkCompletesAll)
 
 // ---------------------------------------------------------------------------
 // StolenWorkProgressAssertions
-// Submit a high volume of stealable tasks (priority 0, worker-local path)
+// Submit a high volume of stealable tasks to the worker queues
 // and verify that the steal metrics reflect actual stealing activity, and
 // that all tasks complete including those that were stolen.
 // ---------------------------------------------------------------------------
@@ -136,24 +136,21 @@ TEST(SchedulerStressTest, StolenWorkProgressAssertions)
 	prism::RuntimeMetrics::Instance().Reset();
 #endif
 
-	CpuThreadPool scheduler(4);
-	auto counter = std::make_shared<std::atomic<int>>(0);
 	constexpr int kNumTasks = 5000;
-
-	// Submit tasks as stealable (priority 0, non-pinned).
-	for (int i = 0; i < kNumTasks; ++i)
+	std::atomic<int> counter{ 0 };
 	{
-		scheduler.Submit([counter]() { counter->fetch_add(1, std::memory_order_relaxed); });
-	}
+		CpuThreadPool scheduler(4);
+		for (int i = 0; i < kNumTasks; ++i)
+			scheduler.Submit([&counter] { counter.fetch_add(1, std::memory_order_relaxed); });
 
-	auto start = std::chrono::steady_clock::now();
-	while (counter->load() < kNumTasks && std::chrono::steady_clock::now() - start < 10s)
-		std::this_thread::yield();
-
-	EXPECT_EQ(counter->load(), kNumTasks) << "Not all stealable tasks completed: " << counter->load() << "/" << kNumTasks;
+		auto start = std::chrono::steady_clock::now();
+		while (counter.load() < kNumTasks && std::chrono::steady_clock::now() - start < 10s)
+			std::this_thread::yield();
+		EXPECT_EQ(counter.load(), kNumTasks);
+	} // Join before reading completion metrics, which are updated after the callbacks.
 
 #ifdef PRISM_RUNTIME_METRICS
-	// Verify that some jobs were completed (whether local or stolen).
+	EXPECT_EQ(prism::RuntimeMetrics::Instance().foreground_fastpath_submits.load(std::memory_order_relaxed), kNumTasks);
 	const auto total_completed = prism::RuntimeMetrics::Instance().worker_local_jobs_completed.load(std::memory_order_relaxed)
 	    + prism::RuntimeMetrics::Instance().stolen_jobs_completed.load(std::memory_order_relaxed);
 
@@ -173,7 +170,6 @@ TEST(SchedulerStressTest, StolenWorkProgressAssertions)
 #else
 	auto& metrics = prism::RuntimeMetrics::Instance();
 	EXPECT_EQ(metrics.foreground_fastpath_submits.load(std::memory_order_relaxed), 0u);
-	EXPECT_EQ(metrics.foreground_fallback_submits.load(std::memory_order_relaxed), 0u);
 	EXPECT_EQ(metrics.steal_attempts.load(std::memory_order_relaxed), 0u);
 	EXPECT_EQ(metrics.steal_successes.load(std::memory_order_relaxed), 0u);
 	EXPECT_EQ(metrics.worker_local_jobs_completed.load(std::memory_order_relaxed), 0u);

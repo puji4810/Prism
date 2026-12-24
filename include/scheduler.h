@@ -4,15 +4,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <new>
-#include <queue>
 #include <semaphore>
 #include <thread>
 #include <type_traits>
@@ -172,11 +171,24 @@ namespace prism
 		    requires(!std::is_same_v<std::decay_t<Executor>, ExecutorRef>)
 		explicit ExecutorRef(Executor& target)
 		    : executor(&target)
-		    , submit([](void* ptr, Job job) { static_cast<Executor*>(ptr)->Submit(std::move(job)); })
+		    , submit(&Dispatch<Executor>)
 		{
 		}
 
 		void Submit(Job job) const { submit(executor, std::move(job)); }
+
+		template <typename Executor>
+		Executor* As() const noexcept
+		{
+			return submit == &Dispatch<Executor> ? static_cast<Executor*>(executor) : nullptr;
+		}
+
+	private:
+		template <typename Executor>
+		static void Dispatch(void* ptr, Job job)
+		{
+			static_cast<Executor*>(ptr)->Submit(std::move(job));
+		}
 	};
 
 	namespace detail
@@ -198,6 +210,78 @@ namespace prism
 #endif
 		};
 
+		struct ChildGroup;
+		struct ReadyQueue;
+		// Worker locks protect queue links and position. The group lock
+		// protects scope links, free slots and the current owner.
+		struct ChildSlot: QueuedJob
+		{
+			ChildSlot* prev = nullptr;
+			ChildSlot* next = nullptr;
+			std::size_t position = 0;
+			ChildSlot* older = nullptr;
+			ChildSlot* newer = nullptr;
+			ReadyQueue* owner = nullptr;
+			ChildGroup* group = nullptr;
+		};
+
+		struct ChildGroup
+		{
+			std::mutex mutex;
+			ChildSlot* first = nullptr;
+			ChildSlot* last = nullptr;
+
+			ChildSlot& Add(InlineJob&& job, ReadyQueue& owner);
+			void Remove(ChildSlot& slot) noexcept;
+
+		private:
+			ChildSlot local;
+			ChildSlot* free = &local;
+			std::vector<std::unique_ptr<ChildSlot[]>> blocks;
+		};
+
+		struct ScopedJob
+		{
+			ChildGroup& group;
+			InlineJob&& job;
+		};
+
+		// A slot's position is the boundary between ordinary jobs at
+		// submission. Equal positions follow list order. Only equality is
+		// needed, so unsigned wraparound also works for pushes at the front.
+		struct ReadyQueue
+		{
+			std::size_t worker_index = 0;
+			std::size_t size() const noexcept { return ordinary.size() + children; }
+			bool empty() const noexcept { return !first && ordinary.empty(); }
+			QueuedJob& front() noexcept
+			{
+				if (FirstIsChild())
+					return *first;
+				return ordinary.front();
+			}
+
+			template <typename F>
+			void emplace_back(F&& fn)
+			{
+				ordinary.emplace_back(std::forward<F>(fn));
+			}
+
+			void emplace_back(ScopedJob child);
+			void pop_front() noexcept;
+			void TakeBack(ReadyQueue& victim);
+			void Extract(ChildSlot& slot, QueuedJob& out) noexcept;
+
+		private:
+			bool FirstIsChild() const noexcept { return first && first->position == begin; }
+			void Unlink(ChildSlot& node) noexcept;
+			std::deque<QueuedJob> ordinary;
+			std::size_t begin = 0;
+			std::size_t children = 0;
+			ChildSlot* first = nullptr;
+			ChildSlot* last = nullptr;
+		};
+
 		// WorkerShard<Element>: the shared worker-queue mechanics used by
 		// CpuThreadPool::WorkThread and BlockingExecutor::Shard.
 		//
@@ -214,37 +298,53 @@ namespace prism
 		//   token that may never come.
 		// - TakeBatchFrom moves a bounded batch between two locked shards and is
 		//   shared by work stealing and proactive backlog sharing.
-		template <typename Element>
+		template <typename Element, typename Queue = std::deque<Element>>
 		struct alignas(64) WorkerShard
 		{
 			std::mutex mutex_;
-			std::deque<Element> queue_;
+			Queue queue_;
 			std::atomic<std::size_t> load_{ 0 };
+
+		private:
 			std::atomic<bool> waiting_{ false };
+
+		public:
 			std::binary_semaphore semaphore_{ 0 };
 
 			std::size_t Load() const noexcept { return load_.load(std::memory_order_relaxed); }
 
-			// Caller must hold mutex_. Wakes the worker iff it registered sleep;
-			// on_wake() runs between the flag transition and the token release.
+			// May be stale. Use only for scheduling decisions outside mutex_.
+			bool IsWaitingHint() const noexcept { return waiting_.load(std::memory_order_relaxed); }
+
+			// Caller must hold mutex_, which serializes all changes to waiting_.
+			bool IsWaitingLocked() const noexcept { return waiting_.load(std::memory_order_relaxed); }
+
+			// On success the caller must release one token. The waiter cannot
+			// register again until it has consumed the matching release.
 			template <typename OnWake>
-			void NotifyWaiting(OnWake&& on_wake)
+			bool TryClaimWakeupLocked(OnWake&& on_wake)
 			{
-				if (waiting_.load(std::memory_order_relaxed))
-				{
-					waiting_.store(false, std::memory_order_relaxed);
-					static_cast<OnWake&&>(on_wake)();
-					semaphore_.release();
-				}
+				if (!IsWaitingLocked())
+					return false;
+				waiting_.store(false, std::memory_order_relaxed);
+				std::forward<OnWake>(on_wake)();
+				return true;
 			}
 
-			// Caller must hold mutex_. Registers intent to sleep; on_sleep()
+			template <typename OnWake>
+			void WakeIfWaitingLocked(OnWake&& on_wake)
+			{
+				if (TryClaimWakeupLocked(std::forward<OnWake>(on_wake)))
+					semaphore_.release();
+			}
+
+			// Register intent to sleep under mutex_. The callback
 			// runs under the same lock for idle-count bookkeeping.
-			template <typename OnSleep>
-			void MarkWaiting(OnSleep&& on_sleep)
+			template <typename OnRegisterWait>
+			void RegisterWaitLocked(OnRegisterWait&& on_register_wait)
 			{
 				waiting_.store(true, std::memory_order_relaxed);
-				static_cast<OnSleep&&>(on_sleep)();
+				std::forward<OnRegisterWait>(on_register_wait)();
 			}
 
 			// Pushes a local job, publishes the queue depth and wakes the worker
@@ -252,11 +352,16 @@ namespace prism
 			template <typename F, typename OnWake>
 			std::size_t Emplace(F&& element, OnWake&& on_wake)
 			{
-				std::lock_guard lock(mutex_);
+				std::unique_lock lock(mutex_);
 				queue_.emplace_back(std::forward<F>(element));
 				const std::size_t depth = queue_.size();
 				load_.store(depth, std::memory_order_relaxed);
-				NotifyWaiting(std::forward<OnWake>(on_wake));
+				if (TryClaimWakeupLocked(std::forward<OnWake>(on_wake)))
+				{
+					// A resumed continuation can pop immediately on wakeup.
+					lock.unlock();
+					semaphore_.release();
+				}
 				return depth;
 			}
 
@@ -283,8 +388,13 @@ namespace prism
 				const std::size_t count = std::min(max_batch, std::max<std::size_t>(1, victim.queue_.size() / 2));
 				for (std::size_t i = 0; i < count; ++i)
 				{
-					queue_.push_front(std::move(victim.queue_.back()));
-					victim.queue_.pop_back();
+					if constexpr (requires { queue_.TakeBack(victim.queue_); })
+						queue_.TakeBack(victim.queue_);
+					else
+					{
+						queue_.push_front(std::move(victim.queue_.back()));
+						victim.queue_.pop_back();
+					}
 					mark_moved(queue_.front());
 				}
 				victim.load_.store(victim.queue_.size(), std::memory_order_relaxed);
@@ -293,58 +403,11 @@ namespace prism
 		};
 	}
 
-	// CpuThreadPool: Worker-local thread pool with fallback priority and delayed task support.
-	//
-	// Architecture (split-role topology):
-	// - N worker threads (WorkThread), each with its own task queue
-	// - Foreground immediate Submit() pushes directly to worker-local queues
-	// - 1 priority dispatcher thread: fallback/background path only
-	// - 1 lazy dispatcher thread: processes delayed tasks (lazy_queue_), dispatches when ready
-	//
-	// Task Submission Paths:
-	// 1. Submit(job): Immediate priority-0 execution
-	//    - throughput-first fast path to worker-local queue
-	//    - worker self-submit -> same worker queue; large backlogs share with idle peers
-	//    - external submit -> round-robin worker queue
-	//
-	// 2. SubmitWithPriority(job, priority): Background/fallback execution
-	//    - priority == 0 uses the same fast path as Submit(job)
-	//    - priority > 0 uses the fallback/background priority queue
-	//
-	// 3. SubmitAfter(deadline, job): Delayed execution
-	//    - Stored in lazy_queue_ until deadline expires
-	//    - LazyLoop wakes up at deadline, pushes directly to a worker when possible
-	//    - Falls back to priority queue (max priority) if direct routing is unsuitable
-	//
-	// 4. SubmitIn(ctx, job): Best-effort affinity to a specific worker thread
-	//    - When ctx is valid for this scheduler: directly pushes to that worker's local queue
-	//    - Jobs remain stealable (work-stealing still applies to affinity-submitted tasks)
-	//    - When ctx is invalid or belongs to a different scheduler: falls back to Submit()
-	//      (default priority-0 fast path with round-robin dispatch)
-	//    - Used for continuation on same thread (cache locality)
-	//
-	// Fallback Dispatch:
-	// - Each worker has its own queue (mutex-protected deque)
-	// - Each worker tracks an approximate atomic load counter for fast external balancing
-	// - All queued jobs are movable; SubmitIn selects the initial destination
-	// - Large backlogs hand a bounded batch to one waiting peer before waking it
-	// - Workers register sleep before their final full peer scan to avoid missed work
-	//
-	// - Shutdown Protocol:
-	// - Exit() sets exit_flag_, wakes all threads.
-	// - Draining: Dispatcher threads and worker threads drain their respective queues before exiting.
-	// - Late Submissions: Submissions during shutdown from threads *external* to this scheduler are unsupported.
-	//   However, submissions from jobs already running on this scheduler's worker threads are supported and drained.
-	// - Delayed Tasks: Pending SubmitAfter tasks are promoted to immediate execution during shutdown.
-	// - Destruction: Destructor calls Exit() and joins all threads. It is an error to call Submit*() concurrently during destruction.
-	// - Exception Policy: Any exception escaping a Job is a bug; the scheduler catches and calls std::terminate() (fail-fast).
-	// - Destructor joins all threads (safe cleanup)
-	//
-	// Thread Safety:
-	// - priority_queue_: protected by priority_mutex_
-	// - lazy_queue_: protected by lazy_mutex_
-	// - Each WorkThread's queue_: protected by its own mutex_
-	// - Semaphores (priority_waiter_, lazy_waiter_, WorkThread::semaphore_) for coordination
+	// CPU jobs run on N workers with stealable local queues. Submit keeps
+	// nested work local and distributes external submissions round-robin.
+	// A patrol thread wakes idle peers when work persists on a busy worker's
+	// queue. Stop external submissions before destruction. Shutdown drains
+	// re-entrant work. Exceptions escaping a job call std::terminate.
 	class CpuThreadPool
 	{
 	public:
@@ -389,42 +452,66 @@ namespace prism
 		// Captures current thread context for SubmitIn().
 		// Returns a valid Context only if called from a worker thread of THIS scheduler instance.
 		// Returns an invalid Context if called from any other thread (including workers of other schedulers).
-		Context CaptureContext() const;
+		Context CaptureContext() const noexcept
+		{
+			return current_scheduler_ == this ? Context(this, current_worker_index_) : Context{};
+		}
+		static CpuThreadPool* Current() noexcept { return current_scheduler_; }
+
+		// A job shares its budget across nested awaits. Sample pressure only
+		// at job boundaries and on exhaustion, never on each hot read.
+		static constexpr std::size_t kInlineBudget = 64;
+		static constexpr std::size_t kContendedBudget = 16;
+
+		// Bound how long the other runnable chains wait for their next turn.
+		// Keep a minimum of four inline completions to amortize a queue trip.
+		static constexpr std::size_t InlineBudgetFor(std::size_t pending) noexcept
+		{
+			if (pending == 0)
+				return kInlineBudget;
+			if (pending == 1)
+				return kContendedBudget;
+			return pending < 4 ? kContendedBudget / 2 : kContendedBudget / 4;
+		}
+
+		bool TryConsumeInlineBudget() const noexcept
+		{
+			if (current_scheduler_ != this)
+				return false;
+			if (inline_remaining_ == 0) [[unlikely]]
+			{
+				if (work_threads_[current_worker_index_].Load() != 0)
+					return false;
+				inline_remaining_ = kInlineBudget;
+			}
+			--inline_remaining_;
+			return true;
+		}
+
+		// Keep cooperative yields FIFO on this worker. Remote completions
+		// can use a sleeping peer when the preferred worker is occupied.
+		template <typename F>
+		void SubmitContinuation(Context preferred, F&& job)
+		{
+			assert(ShouldAcceptSubmitDuringShutdown());
+			const auto index = current_scheduler_ == this ? current_worker_index_ : ChooseContinuationWorker(preferred);
+			EmplaceToWorker(std::forward<F>(job), index);
+		}
 
 		void Submit(Job job);
 		template <typename F>
 		    requires(!std::is_same_v<std::decay_t<F>, Job>)
 		void Submit(F&& job)
 		{
-			SubmitJob(std::forward<F>(job), 0);
+			SubmitJob(std::forward<F>(job));
 		}
 
-		// Submit job with priority (higher number = higher priority).
-		void SubmitWithPriority(Job job, std::size_t priority);
+		// Prefer a waiting worker for independent work. Fall back to Submit's
+		// queue when none is available. Both routes enqueue stealable jobs.
 		template <typename F>
-		    requires(!std::is_same_v<std::decay_t<F>, Job>)
-		void SubmitWithPriority(F&& job, std::size_t priority)
+		void SubmitParallel(F&& job)
 		{
-			SubmitJob(std::forward<F>(job), priority);
-		}
-
-		// Submit job to execute after deadline/delay.
-		void SubmitAfter(std::chrono::steady_clock::time_point deadline, Job job);
-		template <typename F>
-		    requires(!std::is_same_v<std::decay_t<F>, Job>)
-		void SubmitAfter(std::chrono::steady_clock::time_point deadline, F&& job)
-		{
-			SubmitAfterJob(deadline, std::forward<F>(job));
-		}
-		void SubmitAfter(std::chrono::milliseconds delay, Job job)
-		{
-			SubmitAfter(std::chrono::steady_clock::now() + delay, std::move(job));
-		}
-		template <typename F>
-		    requires(!std::is_same_v<std::decay_t<F>, Job>)
-		void SubmitAfter(std::chrono::milliseconds delay, F&& job)
-		{
-			SubmitAfter(std::chrono::steady_clock::now() + delay, std::forward<F>(job));
+			SubmitJob<true>(std::forward<F>(job));
 		}
 
 		// Submit job with best-effort same-worker affinity (for cache locality).
@@ -434,12 +521,10 @@ namespace prism
 		// stealable — other workers may steal it under load, but the affinity-push
 		// maximizes the chance the same-worker executes it.
 		//
-		// Fallback: when ctx is invalid, default-constructed, or captured from a different
-		// scheduler instance, the job is submitted via Submit() (priority-0 fast path with
-		// round-robin dispatch). This fallback guarantees progress; no job is lost.
+		// Invalid or foreign contexts use the ordinary Submit routing.
 		//
 		// During shutdown: only worker re-entrant SubmitIn calls are accepted
-		// (identical to Submit/SubmitAfter policy — see ShouldAcceptSubmitDuringShutdown).
+		// (identical to Submit policy — see ShouldAcceptSubmitDuringShutdown).
 		void SubmitIn(Context ctx, Job job);
 		template <typename F>
 		    requires(!std::is_same_v<std::decay_t<F>, Job>)
@@ -447,15 +532,25 @@ namespace prism
 		{
 			SubmitInJob(ctx, std::forward<F>(job));
 		}
+
+		// Before blocking a pool worker, ask one sleeping peer to steal queued work.
+		// Best effort. Calls from outside this pool have no effect.
+		void NotifyBeforeBlocking();
+
 		// Returns the number of worker threads in the pool.
 		std::size_t WorkerCount() const { return work_threads_.size(); }
+		// Pressure hint only. Never use this observation to skip a wake.
+		bool HasIdleWorkers() const noexcept { return idle_workers_.load(std::memory_order_relaxed) != 0; }
 
 	private:
+		friend class TaskScope;
+		void HelpChildren(detail::ChildGroup& children) noexcept;
+
 		// WorkThread: Worker with its own task queue.
 		// Consumes tasks from its queue and steals from peers under load.
 		// Queue, sleep/wake and batch-transfer mechanics come from the shared
 		// detail::WorkerShard implementation.
-		class alignas(64) WorkThread: public detail::WorkerShard<detail::QueuedJob>
+		class alignas(64) WorkThread: public detail::WorkerShard<detail::QueuedJob, detail::ReadyQueue>
 		{
 			friend class CpuThreadPool;
 
@@ -477,12 +572,11 @@ namespace prism
 			template <typename F>
 			std::size_t Emplace(CpuThreadPool& scheduler, F&& job)
 			{
-				return Shard::Emplace(
-				    std::forward<F>(job), [&scheduler] { scheduler.idle_workers_.fetch_sub(1, std::memory_order_relaxed); });
+				return Shard::Emplace(std::forward<F>(job), [&scheduler] { scheduler.LeaveIdle(); });
 			}
 
-			// Wake: Signal semaphore (used during shutdown)
-			void Wake(CpuThreadPool& scheduler);
+			// Acquires mutex_ before checking whether the worker needs a wakeup.
+			void WakeIfWaiting(CpuThreadPool& scheduler);
 
 			// DrainRemaining: Execute all tasks left in queue after thread has stopped.
 			// Called from destructor after Join(), so no concurrency.
@@ -490,7 +584,7 @@ namespace prism
 			bool DrainRemaining() noexcept;
 
 		private:
-			using Shard = detail::WorkerShard<QueuedJob>;
+			using Shard = detail::WorkerShard<QueuedJob, detail::ReadyQueue>;
 
 			void Consume(CpuThreadPool& scheduler, std::size_t worker_index) noexcept;
 			bool TrySteal(CpuThreadPool& scheduler, std::size_t worker_index, std::uint64_t& rng_state, bool before_sleep);
@@ -500,156 +594,56 @@ namespace prism
 
 			// Called with mutex_ held. One notification per transition out of waiting,
 			// rather than one semaphore token per queued job.
-			void NotifyWaitingWorker(CpuThreadPool& scheduler);
+			void WakeIfWaitingLocked(CpuThreadPool& scheduler);
 			std::jthread thread_{ };
 		};
 
-		struct PriorityTask
-		{
-			PriorityTask() = default;
-			template <typename F>
-			PriorityTask(F&& fn, std::size_t task_priority)
-			    : job(std::forward<F>(fn))
-			    , priority(task_priority)
-			{
-			}
-
-			Job job;
-			std::size_t priority;
-
-			bool operator<(const PriorityTask& rhs) const noexcept { return priority < rhs.priority; }
-		};
-
-		struct LazyTask
-		{
-			LazyTask() = default;
-			template <typename F>
-			LazyTask(F&& fn, std::chrono::steady_clock::time_point task_deadline)
-			    : job(std::forward<F>(fn))
-			    , deadline(task_deadline)
-			{
-			}
-
-			Job job;
-			std::chrono::steady_clock::time_point deadline;
-
-			bool operator<(const LazyTask& rhs) const noexcept { return rhs.deadline < deadline; }
-		};
-
-		bool TryPushToWorker(Job job, std::size_t worker_index);
 		template <typename F>
-		bool TryEmplaceToWorker(F&& job, std::size_t worker_index)
+		void EmplaceToWorker(F&& job, std::size_t worker_index)
 		{
-			if (worker_index >= work_threads_.size())
-			{
-				return false;
-			}
-
+			assert(worker_index < work_threads_.size());
 			const auto depth = work_threads_[worker_index].Emplace(*this, std::forward<F>(job));
 			if (depth >= kShareThreshold && idle_workers_.load(std::memory_order_relaxed) != 0)
 				ShareWork(worker_index);
-			return true;
 		}
 		// Amortize queue transfer and wake costs; small fan-outs retain locality.
 		static constexpr std::size_t kShareThreshold = 128;
 		void ShareWork(std::size_t worker_index);
 		std::size_t ChooseSubmissionWorker();
-		std::size_t ChooseLeastLoadedWorker() const;
+		std::size_t PreferIdleWorker(std::size_t fallback) const noexcept;
+		std::size_t ChooseContinuationWorker(Context preferred);
 
-		// PriorityLoop: Dispatcher thread that processes priority_queue_
-		void PriorityLoop();
+		// Only the first worker leaving an all-idle pool needs to restart patrol.
+		// Called under the worker's queue lock on a successful wake claim.
+		void LeaveIdle()
+		{
+			if (idle_workers_.fetch_sub(1, std::memory_order_relaxed) == work_threads_.size())
+				RequestPatrol();
+		}
 
-		// LazyLoop: Dispatcher thread that processes delayed tasks (lazy_queue_)
-		void LazyLoop();
-
-		// DispatchExpiredTask: push a ready lazy task to a worker or fall back to the priority queue.
-		void DispatchExpiredTask(LazyTask&& task);
-		// PromoteLazyResidueToWorkers: pre-join promotion of delayed tasks so workers can consume them.
-		void PromoteLazyResidueToWorkers();
-		// DrainLazyQueueToEmpty: post-join drain of lazy queue, executing inline when no worker available.
-		void DrainLazyQueueToEmpty(bool& work_remains);
-		// DrainPriorityQueueToEmpty: post-join drain of priority queue, executing inline when no worker available.
-		void DrainPriorityQueueToEmpty(bool& work_remains);
-		// DrainWorkerLocalQueues: drain each worker's remaining local-queue tasks after thread join.
-		void DrainWorkerLocalQueues(bool& work_remains);
+		void RequestPatrol() noexcept;
+		void PatrolLoop();
+		std::size_t InspectBacklog(std::size_t previous);
+		void WakePeer(std::size_t owner);
 
 		bool IsExitRequested() const noexcept;
 		void Exit() noexcept;
-
-		// ── Policy helpers (path-selection decisions) ──────────────────
-		// ShouldUseFastPath: returns true when priority==0 enables the
-		//   worker-local submit fast path rather than priority-queue dispatch.
-		static bool ShouldUseFastPath(std::size_t priority) noexcept;
 
 		// ShouldAcceptSubmitDuringShutdown: gate that permits only worker
 		//   re-entrant submits after exit_flag_ is set.
 		bool ShouldAcceptSubmitDuringShutdown() const noexcept;
 
-		// ShouldPromoteLazyTask: returns true when a delayed task's deadline
-		//   has expired, meaning it should be dispatched immediately.
-		static bool ShouldPromoteLazyTask(const LazyTask& task, std::chrono::steady_clock::time_point now) noexcept;
-
-		// ── Mechanics helpers (queue/thread operations) ─────────────────
-		// PushToPriorityQueue: enqueue a job into priority_queue_ and
-		//   optionally wake the priority dispatcher thread.
-		void PushToPriorityQueue(Job job, std::size_t priority, bool wake = true);
-		template <typename F>
-		void PushToPriorityQueue(F&& job, std::size_t priority, bool wake = true)
-		{
-			{
-				std::lock_guard lock(priority_mutex_);
-				priority_queue_.emplace(std::forward<F>(job), priority);
-			}
-			if (wake)
-			{
-				priority_waiter_.release();
-			}
-		}
-
-		template <typename F>
-		void SubmitJob(F&& job, std::size_t priority)
+		template <bool PreferIdle = false, typename F>
+		void SubmitJob(F&& job)
 		{
 			assert(ShouldAcceptSubmitDuringShutdown());
-
-			if (ShouldUseFastPath(priority))
-			{
-				if (current_scheduler_ == this)
-				{
-					if (TryEmplaceToWorker(std::forward<F>(job), current_worker_index_))
-					{
+			auto index = current_scheduler_ == this ? current_worker_index_ : ChooseSubmissionWorker();
+			if constexpr (PreferIdle)
+				index = PreferIdleWorker(index);
+			EmplaceToWorker(std::forward<F>(job), index);
 #ifdef PRISM_RUNTIME_METRICS
-						RecordForegroundFastPathSubmit();
+			RecordForegroundFastPathSubmit();
 #endif
-						return;
-					}
-				}
-
-				const auto worker_index = ChooseSubmissionWorker();
-				if (TryEmplaceToWorker(std::forward<F>(job), worker_index))
-				{
-#ifdef PRISM_RUNTIME_METRICS
-					RecordForegroundFastPathSubmit();
-#endif
-					return;
-				}
-			}
-
-#ifdef PRISM_RUNTIME_METRICS
-			RecordForegroundFallbackSubmit();
-#endif
-			PushToPriorityQueue(std::forward<F>(job), priority, /*wake=*/true);
-		}
-
-		template <typename F>
-		void SubmitAfterJob(std::chrono::steady_clock::time_point deadline, F&& job)
-		{
-			assert(ShouldAcceptSubmitDuringShutdown());
-
-			{
-				std::lock_guard lock(lazy_mutex_);
-				lazy_queue_.emplace(std::forward<F>(job), deadline);
-			}
-			lazy_waiter_.release();
 		}
 
 		template <typename F>
@@ -657,8 +651,9 @@ namespace prism
 		{
 			assert(ShouldAcceptSubmitDuringShutdown());
 
-			if (ctx.scheduler_ == this && TryEmplaceToWorker(std::forward<F>(job), ctx.worker_index_))
+			if (ctx.scheduler_ == this && ctx.worker_index_ < work_threads_.size())
 			{
+				EmplaceToWorker(std::forward<F>(job), ctx.worker_index_);
 				return;
 			}
 
@@ -668,7 +663,7 @@ namespace prism
 			    " Falling back to Submit().\n",
 			    static_cast<const void*>(this), static_cast<const void*>(ctx.scheduler_), ctx.worker_index_);
 #endif
-			SubmitJob(std::forward<F>(job), 0);
+			SubmitJob(std::forward<F>(job));
 		}
 
 		std::vector<WorkThread> work_threads_;
@@ -677,26 +672,17 @@ namespace prism
 		std::atomic<std::size_t> idle_workers_;
 		std::atomic<std::size_t> submit_cursor_{ 0 };
 
-		std::priority_queue<LazyTask> lazy_queue_;
-		std::priority_queue<PriorityTask> priority_queue_;
-
-		std::counting_semaphore<> lazy_waiter_{ 0z };
-		std::counting_semaphore<> priority_waiter_{ 0z };
-		std::mutex lazy_mutex_;
-		std::mutex priority_mutex_;
-
-		std::jthread lazy_thread_;
-		std::jthread priority_thread_;
-
+		std::jthread patrol_thread_;
 		std::atomic<bool> exit_flag_{ false };
+		std::atomic<bool> patrol_requested_{ false };
 
 #ifdef PRISM_RUNTIME_METRICS
 		static void RecordForegroundFastPathSubmit() noexcept;
-		static void RecordForegroundFallbackSubmit() noexcept;
 #endif
 
-		static thread_local const CpuThreadPool* current_scheduler_;
-		static thread_local std::size_t current_worker_index_;
+		static inline thread_local CpuThreadPool* current_scheduler_ = nullptr;
+		static inline thread_local std::size_t inline_remaining_ = 0;
+		static inline thread_local std::size_t current_worker_index_ = 0;
 	};
 }
 

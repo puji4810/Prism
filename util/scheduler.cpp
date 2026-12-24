@@ -5,23 +5,16 @@
 #endif
 
 #include <algorithm>
-#include <limits>
 #include <cassert>
-#include <cstdio>
+#include <chrono>
 
 namespace prism
 {
 	namespace
 	{
 		constexpr std::size_t kMinThreads = 2;
-		constexpr std::size_t kLazyFallbackPriority = (std::numeric_limits<std::size_t>::max)();
-		// Sleeping workers rescan peers on these idle timeouts: a worker blocked
-		// inside a job cannot drain its own queue, so rescans bound how long
-		// queued work can sit behind it while every peer sleeps. The busy
-		// cadence applies while any worker is not registered for sleep; a fully
-		// idle pool cannot gain work without a wakeup and only gets the slow tick.
-		constexpr std::chrono::microseconds kBusyRescanInterval{ 100 };
-		constexpr std::chrono::milliseconds kIdleRescanInterval{ 4 };
+		constexpr std::chrono::microseconds kPatrolInterval{ 100 };
+		constexpr std::chrono::milliseconds kWorkerRescanInterval{ 4 };
 
 		std::size_t DefaultThreadCount(std::size_t requested)
 		{
@@ -40,14 +33,140 @@ namespace prism
 		}
 	}
 
-	thread_local const CpuThreadPool* CpuThreadPool::current_scheduler_ = nullptr;
-	thread_local std::size_t CpuThreadPool::current_worker_index_ = 0;
-
-	CpuThreadPool::Context CpuThreadPool::CaptureContext() const
+	namespace detail
 	{
-		if (current_scheduler_ == this)
-			return Context(this, current_worker_index_);
-		return Context{ };
+		ChildSlot& ChildGroup::Add(InlineJob&& job, ReadyQueue& owner)
+		{
+			if (!free)
+			{
+				constexpr std::size_t kBlockSize = 16;
+				auto& block = blocks.emplace_back(std::make_unique<ChildSlot[]>(kBlockSize));
+				for (std::size_t i = 0; i < kBlockSize; ++i)
+				{
+					block[i].newer = free;
+					free = &block[i];
+				}
+			}
+
+			auto& slot = *free;
+			free = slot.newer;
+			slot.job = std::move(job);
+#ifdef PRISM_RUNTIME_METRICS
+			slot.stolen = false;
+#endif
+			slot.group = this;
+			slot.owner = &owner;
+			slot.older = last;
+			slot.newer = nullptr;
+			(last ? last->newer : first) = &slot;
+			last = &slot;
+			return slot;
+		}
+
+		void ChildGroup::Remove(ChildSlot& slot) noexcept
+		{
+			assert(slot.group == this && !slot.job);
+			(slot.older ? slot.older->newer : first) = slot.newer;
+			(slot.newer ? slot.newer->older : last) = slot.older;
+			slot.owner = nullptr;
+			slot.group = nullptr;
+			slot.older = nullptr;
+			slot.newer = free;
+			free = &slot;
+		}
+
+		void ReadyQueue::Unlink(ChildSlot& node) noexcept
+		{
+			(node.prev ? node.prev->next : first) = node.next;
+			(node.next ? node.next->prev : last) = node.prev;
+			node.prev = node.next = nullptr;
+			--children;
+		}
+
+		void ReadyQueue::emplace_back(ScopedJob child)
+		{
+			std::lock_guard lock(child.group.mutex);
+			auto& slot = child.group.Add(std::move(child.job), *this);
+			slot.position = begin + ordinary.size();
+			slot.prev = last;
+			(last ? last->next : first) = &slot;
+			last = &slot;
+			++children;
+		}
+
+		void ReadyQueue::pop_front() noexcept
+		{
+			if (!FirstIsChild())
+			{
+				ordinary.pop_front();
+				++begin;
+				return;
+			}
+			auto& slot = *first;
+			std::lock_guard lock(slot.group->mutex);
+			Unlink(slot);
+			slot.group->Remove(slot);
+		}
+
+		void ReadyQueue::TakeBack(ReadyQueue& victim)
+		{
+			if (!victim.last || victim.last->position != victim.begin + victim.ordinary.size())
+			{
+				ordinary.push_front(std::move(victim.ordinary.back()));
+				victim.ordinary.pop_back();
+				--begin;
+				return;
+			}
+			auto& slot = *victim.last;
+			std::lock_guard lock(slot.group->mutex);
+			victim.Unlink(slot);
+			slot.owner = this;
+			slot.position = begin;
+			slot.next = first;
+			(first ? first->prev : last) = &slot;
+			first = &slot;
+			++children;
+		}
+
+		// The caller holds both the worker lock and the group lock.
+		void ReadyQueue::Extract(ChildSlot& slot, QueuedJob& out) noexcept
+		{
+			assert(slot.owner == this);
+			out = std::move(slot);
+			Unlink(slot);
+			slot.group->Remove(slot);
+		}
+	}
+
+	void CpuThreadPool::HelpChildren(detail::ChildGroup& children) noexcept
+	{
+		assert(current_scheduler_ == this);
+		auto& self = work_threads_[current_worker_index_];
+		for (;;)
+		{
+			// Lock order is worker(s), then group. Snapshot only the stable
+			// worker identity and recheck after any concurrent steal or pop.
+			std::size_t index;
+			{
+				std::lock_guard lock(children.mutex);
+				if (!children.first)
+					return;
+				index = children.first->owner->worker_index;
+			}
+			detail::QueuedJob child;
+			{
+				auto& worker = work_threads_[index];
+				std::lock_guard worker_lock(worker.mutex_);
+				std::lock_guard group_lock(children.mutex);
+				if (!children.first || children.first->owner != &worker.queue_)
+					continue;
+				worker.queue_.Extract(*children.first, child);
+				worker.load_.store(worker.queue_.size(), std::memory_order_relaxed);
+			}
+			const auto budget = inline_remaining_;
+			self.HandleJobCompletion(child, *this);
+			inline_remaining_ = budget;
+		}
 	}
 
 	CpuThreadPool::CpuThreadPool(std::size_t num_threads)
@@ -56,58 +175,45 @@ namespace prism
 	{
 		for (std::size_t i = 0; i < work_threads_.size(); ++i)
 		{
+			work_threads_[i].queue_.worker_index = i;
 			work_threads_[i].Start(*this, i);
 		}
 
-		lazy_thread_ = std::jthread([this] { LazyLoop(); });
-		priority_thread_ = std::jthread([this] { PriorityLoop(); });
+		patrol_thread_ = std::jthread([this] { PatrolLoop(); });
 	}
 
 	CpuThreadPool::~CpuThreadPool()
 	{
 		Exit();
 
-		// Step 1: join dispatcher threads so they are no longer reading/writing queues.
-		if (lazy_thread_.joinable())
-		{
-			lazy_thread_.join();
-		}
-		if (priority_thread_.joinable())
-		{
-			priority_thread_.join();
-		}
+		patrol_thread_.join();
 
-		// Step 2: promote any delayed residue before workers stop draining so shutdown-visible
-		// worker execution/stealing can still consume the promoted work.
-		PromoteLazyResidueToWorkers();
-		for (auto& t : work_threads_)
-		{
-			t.Wake(*this);
-		}
-
-		// Step 3: workers drain their local queues (and may steal peer work) until empty.
+		// Workers drain their local queues (and may steal peer work) until empty.
 		for (auto& t : work_threads_)
 		{
 			t.Join();
 		}
 
-		// Step 4: sequential drain — all threads are stopped, no more races.
-		// Loop until stable: tasks executed during drain may call Submit() again,
-		// creating new entries that must also be drained.
-		// Mark this (destructor) thread as belonging to the scheduler so that
-		// re-entrant Submit* calls from within drained jobs satisfy the debug guard.
-		const auto* prev_scheduler = current_scheduler_;
+		// A worker can enqueue onto a peer that has already exited. Run the
+		// final drain as a pool worker so these jobs can submit more work.
+		auto* prev_scheduler = current_scheduler_;
+		const auto previous_worker = current_worker_index_;
+		const auto previous_budget = inline_remaining_;
+		current_worker_index_ = 0;
 		current_scheduler_ = this;
-		bool work_remains = true;
-		while (work_remains)
+		bool did_work;
+		do
 		{
-			work_remains = false;
-
-			DrainLazyQueueToEmpty(work_remains);
-			DrainPriorityQueueToEmpty(work_remains);
-			DrainWorkerLocalQueues(work_remains);
-		}
+			did_work = false;
+			for (auto& t : work_threads_)
+			{
+				if (t.DrainRemaining())
+					did_work = true;
+			}
+		} while (did_work);
 		current_scheduler_ = prev_scheduler;
+		current_worker_index_ = previous_worker;
+		inline_remaining_ = previous_budget;
 	}
 
 	bool CpuThreadPool::IsExitRequested() const noexcept { return exit_flag_.load(std::memory_order_acquire); }
@@ -119,219 +225,102 @@ namespace prism
 			return;
 		}
 
-		lazy_waiter_.release();
-		priority_waiter_.release();
+		RequestPatrol();
 		for (auto& t : work_threads_)
 		{
-			t.Wake(*this);
+			t.WakeIfWaiting(*this);
 		}
 	}
-
-	// ── Policy helpers ─────────────────────────────────────────────────
-
-	bool CpuThreadPool::ShouldUseFastPath(std::size_t priority) noexcept { return priority == 0; }
 
 	bool CpuThreadPool::ShouldAcceptSubmitDuringShutdown() const noexcept { return !IsExitRequested() || (current_scheduler_ == this); }
 
-	bool CpuThreadPool::ShouldPromoteLazyTask(const LazyTask& task, std::chrono::steady_clock::time_point now) noexcept
+	void CpuThreadPool::RequestPatrol() noexcept
 	{
-		return task.deadline <= now;
+		// Retain a wake that arrives before the patrol thread parks. One
+		// pending request covers all subsequent wakes until it is consumed.
+		if (!patrol_requested_.exchange(true, std::memory_order_release))
+			patrol_requested_.notify_one();
 	}
 
-	// ── Mechanics helpers ──────────────────────────────────────────────
-
-	void CpuThreadPool::PushToPriorityQueue(Job job, std::size_t priority, bool wake)
-	{
-		{
-			std::lock_guard lock(priority_mutex_);
-			priority_queue_.push(PriorityTask{ std::move(job), priority });
-		}
-		if (wake)
-		{
-			priority_waiter_.release();
-		}
-	}
-
-	void CpuThreadPool::Submit(Job job) { SubmitJob(std::move(job), 0); }
-
-	void CpuThreadPool::SubmitWithPriority(Job job, std::size_t priority) { SubmitJob(std::move(job), priority); }
-
-	void CpuThreadPool::SubmitAfter(std::chrono::steady_clock::time_point deadline, Job job) { SubmitAfterJob(deadline, std::move(job)); }
+	void CpuThreadPool::Submit(Job job) { SubmitJob(std::move(job)); }
 
 	void CpuThreadPool::SubmitIn(Context ctx, Job job) { SubmitInJob(ctx, std::move(job)); }
 
-	bool CpuThreadPool::TryPushToWorker(Job job, std::size_t worker_index) { return TryEmplaceToWorker(std::move(job), worker_index); }
-
-	std::size_t CpuThreadPool::ChooseLeastLoadedWorker() const
+	std::size_t CpuThreadPool::ChooseContinuationWorker(Context preferred)
 	{
-		std::size_t best_index = 0;
-		std::size_t best_load = work_threads_.front().Load();
-		for (std::size_t i = 1; i < work_threads_.size(); ++i)
+		const auto index = preferred.scheduler_ == this && preferred.worker_index_ < work_threads_.size() ? preferred.worker_index_
+		                                                                                                  : ChooseSubmissionWorker();
+		// A sleep flag is only a hint. Enqueue checks it under the queue mutex
+		// and owns the wake token. Probe one neighbor to bound migration costs.
+		if (!work_threads_[index].IsWaitingHint())
 		{
-			const auto load = work_threads_[i].Load();
-			if (load < best_load)
-			{
-				best_load = load;
-				best_index = i;
-			}
+			const auto peer = index + 1 == work_threads_.size() ? 0 : index + 1;
+			if (work_threads_[peer].IsWaitingHint())
+				return peer;
 		}
-		return best_index;
+		return index;
 	}
 
 	std::size_t CpuThreadPool::ChooseSubmissionWorker()
 	{
-		const auto worker_count = work_threads_.size();
-		if (worker_count == 0)
-		{
-			return 0;
-		}
-		return submit_cursor_.fetch_add(1, std::memory_order_relaxed) % worker_count;
+		return submit_cursor_.fetch_add(1, std::memory_order_relaxed) % work_threads_.size();
 	}
 
-	void CpuThreadPool::DispatchExpiredTask(LazyTask&& task)
+	std::size_t CpuThreadPool::PreferIdleWorker(std::size_t fallback) const noexcept
 	{
-		const auto worker_index = ChooseLeastLoadedWorker();
-		if (!TryPushToWorker(std::move(task.job), worker_index))
+		if (!HasIdleWorkers())
+			return fallback;
+
+		// Hints only choose a queue. Emplace still owns publication and wakeup
+		// under that queue's lock if another submitter races us.
+		auto index = fallback;
+		do
 		{
-			PushToPriorityQueue(std::move(task.job), kLazyFallbackPriority, /*wake=*/true);
-		}
+			if (work_threads_[index].IsWaitingHint())
+				return index;
+			if (++index == work_threads_.size())
+				index = 0;
+		} while (index != fallback);
+		return fallback;
 	}
 
-	void CpuThreadPool::PromoteLazyResidueToWorkers()
+	std::size_t CpuThreadPool::InspectBacklog(std::size_t previous)
 	{
-		while (!lazy_queue_.empty())
-		{
-			auto task = std::move(const_cast<LazyTask&>(lazy_queue_.top()));
-			lazy_queue_.pop();
-			if (!TryPushToWorker(std::move(task.job), ChooseLeastLoadedWorker()))
-			{
-				std::lock_guard lock(priority_mutex_);
-				priority_queue_.push(PriorityTask{ std::move(task.job), kLazyFallbackPriority });
-			}
-		}
-	}
+		const auto count = work_threads_.size();
+		if (!HasIdleWorkers())
+			return count;
 
-	void CpuThreadPool::DrainLazyQueueToEmpty(bool& work_remains)
-	{
-		while (!lazy_queue_.empty())
+		for (std::size_t i = 0; i < count; ++i)
 		{
-			auto task = std::move(const_cast<LazyTask&>(lazy_queue_.top()));
-			lazy_queue_.pop();
-			if (TryPushToWorker(std::move(task.job), ChooseLeastLoadedWorker()))
-			{
-				work_remains = true;
+			if (work_threads_[i].Load() == 0)
 				continue;
-			}
-			try
-			{
-				task.job();
-			}
-			catch (...)
-			{
-				std::terminate();
-			}
-			work_remains = true;
+			// Give short-lived local work a chance to finish. Two observations
+			// of the same nonempty queue are a hint to wake one potential thief.
+			if (i == previous)
+				WakePeer(i);
+			return i;
 		}
+		return count;
 	}
 
-	void CpuThreadPool::DrainPriorityQueueToEmpty(bool& work_remains)
+	void CpuThreadPool::PatrolLoop()
 	{
-		while (!priority_queue_.empty())
+		const auto count = work_threads_.size();
+		auto previous = count;
+		while (!IsExitRequested())
 		{
-			auto job = std::move(const_cast<Job&>(priority_queue_.top().job));
-			priority_queue_.pop();
-			if (TryPushToWorker(std::move(job), ChooseLeastLoadedWorker()))
+			if (idle_workers_.load(std::memory_order_relaxed) == count)
 			{
-				work_remains = true;
-				continue;
-			}
-			try
-			{
-				job();
-			}
-			catch (...)
-			{
-				std::terminate();
-			}
-			work_remains = true;
-		}
-	}
-
-	void CpuThreadPool::DrainWorkerLocalQueues(bool& work_remains)
-	{
-		for (auto& t : work_threads_)
-		{
-			if (t.DrainRemaining())
-				work_remains = true;
-		}
-	}
-
-	void CpuThreadPool::PriorityLoop()
-	{
-		while (true)
-		{
-			priority_waiter_.acquire();
-			if (IsExitRequested())
-			{
-				break;
-			}
-
-			while (true)
-			{
-				PriorityTask task;
-				{
-					std::lock_guard lock(priority_mutex_);
-					// Over-notification from worker threads may result in an empty queue.
-					if (priority_queue_.empty())
-					{
-						break;
-					}
-					task = std::move(const_cast<PriorityTask&>(priority_queue_.top()));
-					priority_queue_.pop();
-				}
-
-				(void)TryPushToWorker(std::move(task.job), ChooseLeastLoadedWorker());
-			}
-		}
-	}
-
-	void CpuThreadPool::LazyLoop()
-	{
-		while (true)
-		{
-			lazy_waiter_.acquire();
-			if (IsExitRequested())
-			{
-				break;
-			}
-
-			std::unique_lock lock(lazy_mutex_);
-			if (lazy_queue_.empty())
-			{
+				previous = count;
+				patrol_requested_.wait(false, std::memory_order_acquire);
+				// Acquire even merged requests, then recheck exit and activity.
+				patrol_requested_.exchange(false, std::memory_order_acquire);
 				continue;
 			}
 
-			const auto deadline = lazy_queue_.top().deadline;
-			const auto now = std::chrono::steady_clock::now();
-			if (deadline <= now) // POLICY: deadline expired?
-			{
-				auto task = std::move(const_cast<LazyTask&>(lazy_queue_.top()));
-				lazy_queue_.pop();
-				if (!lazy_queue_.empty())
-				{
-					lazy_waiter_.release();
-				}
-				lock.unlock();
-
-				DispatchExpiredTask(std::move(task));
-			}
-			else
-			{
-				lock.unlock();
-
-				(void)lazy_waiter_.try_acquire_until(deadline);
-				lazy_waiter_.release();
-			}
+			std::this_thread::sleep_for(kPatrolInterval);
+			if (!IsExitRequested())
+				previous = InspectBacklog(previous);
 		}
 	}
 
@@ -359,6 +348,7 @@ namespace prism
 			load_.store(queue_.size(), std::memory_order_relaxed);
 			try
 			{
+				inline_remaining_ = kInlineBudget;
 				job();
 			}
 			catch (...)
@@ -372,15 +362,43 @@ namespace prism
 
 	std::thread::id CpuThreadPool::WorkThread::Id() const { return thread_.get_id(); }
 
-	void CpuThreadPool::WorkThread::NotifyWaitingWorker(CpuThreadPool& scheduler)
+	void CpuThreadPool::WorkThread::WakeIfWaitingLocked(CpuThreadPool& scheduler)
 	{
-		NotifyWaiting([&scheduler] { scheduler.idle_workers_.fetch_sub(1, std::memory_order_relaxed); });
+		Shard::WakeIfWaitingLocked([&scheduler] { scheduler.LeaveIdle(); });
 	}
 
-	void CpuThreadPool::WorkThread::Wake(CpuThreadPool& scheduler)
+	void CpuThreadPool::WorkThread::WakeIfWaiting(CpuThreadPool& scheduler)
 	{
 		std::lock_guard lock(mutex_);
-		NotifyWaitingWorker(scheduler);
+		WakeIfWaitingLocked(scheduler);
+	}
+
+	void CpuThreadPool::NotifyBeforeBlocking()
+	{
+		if (current_scheduler_ != this)
+			return;
+
+		const auto index = current_worker_index_;
+		if (work_threads_[index].Load() == 0 || !HasIdleWorkers())
+			return;
+
+		WakePeer(index);
+	}
+
+	void CpuThreadPool::WakePeer(std::size_t index)
+	{
+		// The peer runs its usual steal scan after consuming the wake token.
+		for (std::size_t offset = 1; offset < work_threads_.size(); ++offset)
+		{
+			auto& peer = work_threads_[(index + offset) % work_threads_.size()];
+			if (!peer.IsWaitingHint())
+				continue;
+			std::lock_guard lock(peer.mutex_);
+			if (!peer.IsWaitingLocked())
+				continue;
+			peer.WakeIfWaitingLocked(*this);
+			return;
+		}
 	}
 
 	void CpuThreadPool::ShareWork(std::size_t worker_index)
@@ -389,15 +407,15 @@ namespace prism
 		for (std::size_t offset = 1; offset < work_threads_.size(); ++offset)
 		{
 			auto& peer = work_threads_[(worker_index + offset) % work_threads_.size()];
-			if (!peer.waiting_.load(std::memory_order_relaxed))
+			if (!peer.IsWaitingHint())
 				continue;
 			std::scoped_lock lock(source.mutex_, peer.mutex_);
 			if (source.queue_.size() < kShareThreshold)
 				return;
-			if (!peer.waiting_.load(std::memory_order_relaxed) || !peer.queue_.empty())
+			if (!peer.IsWaitingLocked() || !peer.queue_.empty())
 				continue;
 			peer.TakeBatchFrom(source);
-			peer.NotifyWaitingWorker(*this);
+			peer.WakeIfWaitingLocked(*this);
 			return; // One useful wake per batch, never a broadcast.
 		}
 	}
@@ -420,9 +438,8 @@ namespace prism
 	{
 		const auto count = scheduler.work_threads_.size();
 		const auto start = (worker_index + 1 + NextRandom(rng_state) % (count - 1)) % count;
-		// First try one victim while active. After registering sleep, check every
-		// peer under its queue mutex: a producer either observes our registration
-		// or we observe its backlog. The full scan closes the missed-wake race.
+		// Try one victim while active. After registering sleep, scan every
+		// peer and verify promising load hints under the queue locks.
 		for (std::size_t offset = 0; offset < (before_sleep ? count : 1); ++offset)
 		{
 			const auto victim_index = (start + offset) % count;
@@ -442,7 +459,7 @@ namespace prism
 			if (victim.queue_.empty())
 				continue;
 			TakeBatchFrom(victim);
-			NotifyWaitingWorker(scheduler);
+			WakeIfWaitingLocked(scheduler);
 #ifdef PRISM_RUNTIME_METRICS
 			RuntimeMetrics::Instance().steal_successes.fetch_add(1, std::memory_order_relaxed);
 #endif
@@ -455,6 +472,7 @@ namespace prism
 	{
 		try
 		{
+			inline_remaining_ = InlineBudgetFor(Load());
 			job.job();
 		}
 		catch (...)
@@ -511,27 +529,17 @@ namespace prism
 					continue;
 				if (scheduler.IsExitRequested())
 					break;
-				MarkWaiting([&scheduler] { scheduler.idle_workers_.fetch_add(1, std::memory_order_relaxed); });
+				RegisterWaitLocked([&scheduler] { scheduler.idle_workers_.fetch_add(1, std::memory_order_relaxed); });
 			}
 			TrySteal(scheduler, worker_index, rng_state, true);
-			// Even a successful steal supplies a token through NotifyWaitingWorker.
+			// Even a successful steal supplies a token through WakeIfWaitingLocked.
 			// Consume exactly one before processing jobs or registering sleep again.
-			// While any peer is not registered for sleep, rescan on the busy
-			// cadence: a worker blocked inside a job cannot drain its own queue,
-			// and sleeping peers never rescan, so without this a burst tail could
-			// sit queued while all peers sleep.
-			while (true)
+			// Keep a slow fallback if the patrol thread is delayed. Check
+			// activity after each timeout so a newly busy peer gets this scan.
+			while (!semaphore_.try_acquire_for(kWorkerRescanInterval))
 			{
-				const bool peers_active
-				    = scheduler.idle_workers_.load(std::memory_order_relaxed) < scheduler.work_threads_.size();
-				if (semaphore_.try_acquire_for(peers_active ? kBusyRescanInterval : kIdleRescanInterval))
-				{
-					break;
-				}
-				if (peers_active)
-				{
+				if (scheduler.idle_workers_.load(std::memory_order_relaxed) < scheduler.work_threads_.size())
 					TrySteal(scheduler, worker_index, rng_state, true);
-				}
 			}
 		}
 
@@ -544,11 +552,6 @@ namespace prism
 	void CpuThreadPool::RecordForegroundFastPathSubmit() noexcept
 	{
 		RuntimeMetrics::Instance().foreground_fastpath_submits.fetch_add(1, std::memory_order_relaxed);
-	}
-
-	void CpuThreadPool::RecordForegroundFallbackSubmit() noexcept
-	{
-		RuntimeMetrics::Instance().foreground_fallback_submits.fetch_add(1, std::memory_order_relaxed);
 	}
 #endif
 
