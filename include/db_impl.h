@@ -8,19 +8,24 @@
 #include "result.h"
 #include "async_write_op.h"
 #include "task_scope.h"
+#include "operation_scope.h"
+#include "flush_pacer.h"
+#include "scheduler.h"
 #include "version_set.h"
 
 #include <atomic>
 #include <array>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <shared_mutex>
-#include <span>
 #include <string>
+#include <vector>
 
 namespace prism
 {
@@ -94,6 +99,7 @@ namespace prism
 
 		DBImpl(const Options& options, const std::string& dbname, AsyncRuntime* runtime = nullptr);
 		~DBImpl();
+		Status Close();
 		Status Put(const WriteOptions& options, const Slice& key, const Slice& value);
 		Status Put(const Slice& key, const Slice& value) { return Put(WriteOptions(), key, value); }
 		Result<std::string> Get(const ReadOptions& options, const Slice& key);
@@ -129,8 +135,14 @@ namespace prism
 			std::unique_lock<std::shared_mutex> lock(mutex_);
 			pending_outputs_.insert(number);
 		}
+		bool TEST_HasWriteDrain() const { return !operations_.Idle(kWriteSlot); }
 		bool TEST_HasImmutableMemTable() const;
 		int TEST_NumLevelFiles(int level) const;
+		bool TEST_WriterParked() const
+		{
+			std::shared_lock lock(mutex_);
+			return static_cast<bool>(writer_retry_);
+		}
 		void TEST_SetBackgroundError(const Status& status);
 		void TEST_HoldBackgroundCompaction(bool hold);
 		int TEST_BackgroundCompactionStartCount() const;
@@ -158,16 +170,24 @@ namespace prism
 
 	private:
 		friend class AsyncDB;
+		friend class AsyncCloseOp;
 		friend class CompactionExecutionTest;
 		friend class CompactionController;
 		friend class WriteCoordinator;
+		friend struct WriteGroupTestAccess;
 
-		struct CompactionWorkResult
-		{
-			std::vector<FileMetaData> outputs;
-			uint64_t total_bytes = 0;
-			bool completed = false;
-		};
+		using CloseCallback = std::move_only_function<void(Status)>;
+		std::optional<Status> StartClose(CloseCallback callback);
+		void WakeBackgroundWaiters();
+		void NotifyBackgroundProgressLocked();
+		void FinishClose();
+
+		struct TableJob;
+		Status BuildMemTableLocked(MemTable* mem, TableJob& job);
+		Status FlushRecoveryTable();
+		Status CommitVersionLocked(VersionEdit& edit, TableJob* job = nullptr);
+		void DrainReadyInstallsLocked();
+		Status RunMergeLocked(std::unique_ptr<Compaction> merge, StopToken stop_token, bool trivial);
 
 		struct WritePlan
 		{
@@ -191,25 +211,15 @@ namespace prism
 
 		static constexpr std::size_t kPointReadEpochCount = 2;
 		static constexpr std::size_t kPointReadShardCount = 64;
-		struct alignas(64) PointReadCounter
-		{
-			std::atomic<uint32_t> value{ 0 };
-		};
+		static constexpr std::size_t kWriteSlot = kPointReadEpochCount * kPointReadShardCount;
+		static constexpr std::size_t kBackgroundSlot = kWriteSlot + 1;
+		using Operations = OperationScope<kBackgroundSlot + 1>;
 		struct PointRead;
 		struct PointReadGuard
 		{
-			PointReadGuard() = default;
-			PointReadGuard(DBImpl* db_arg, SuperVersion* view_arg, std::size_t epoch_arg, std::size_t shard_arg);
-			~PointReadGuard();
-			PointReadGuard(PointReadGuard&& other) noexcept;
-			PointReadGuard& operator=(PointReadGuard&& other) noexcept;
-			PointReadGuard(const PointReadGuard&) = delete;
-			PointReadGuard& operator=(const PointReadGuard&) = delete;
-
 			DBImpl* db = nullptr;
 			SuperVersion* view = nullptr;
-			std::size_t epoch = 0;
-			std::size_t shard = 0;
+			Operations::Guard operation;
 		};
 
 		class RecoveryHandler;
@@ -218,27 +228,33 @@ namespace prism
 		AsyncWriteOp WriteAsync(const WriteOptions& options, WriteBatch batch);
 		AsyncWriteOp WriteAsync(
 		    const WriteOptions& options, WriteBatch batch, void* keep_alive, void (*release_keep_alive)(void*));
-		Status PlanWriteGroupForCoordinator(std::span<WriteRequestState* const> requests, WriteBatch* merged, WritePlan* plan);
+		enum class WriteAttempt { Initial, AfterDelay, Rotate };
+		enum class WriteRoom { Ready, Slowdown, Pace, Immutable, Level0, PreparingLog, Rotate };
+		// nullopt transfers the selected group to a single deferred retry.
+		std::optional<Status> PlanWriteGroupForCoordinator(
+		    std::vector<WriteRequestState*>& requests, WriteBatch* merged, WritePlan* plan, WriteAttempt attempt);
+		void DeferWriteLocked(std::vector<WriteRequestState*> group, WriteRoom reason, WriteAttempt attempt,
+		    std::chrono::microseconds delay = {});
 		void StartWritePlanForCoordinator(const WritePlan& plan, std::function<void(Status)> completion);
-		Status CommitWriteGroupForCoordinator(std::span<WriteRequestState* const> requests, const WritePlan& plan);
+		Status CommitWriteGroupForCoordinator(const WritePlan& plan);
 		void RecordWriteFailureForCoordinator(const Status& status);
 		Status Recover();
 		Status ApplyBatch(const WriteBatch& batch, MemTable* target);
 		PointReadGuard AcquirePointRead();
-		void ReleasePointRead(std::size_t epoch, std::size_t shard) noexcept;
 		bool PointReadEpochIdle(std::size_t epoch) const noexcept;
-		Status MakeRoomForWrite(bool force, std::unique_lock<std::shared_mutex>& lock);
+		Result<WriteRoom> MakeRoomForWrite(WriteAttempt attempt);
+		Result<WriteRoom> RotateMemTable(std::unique_lock<std::shared_mutex>& lock);
 		void MaybeScheduleCompaction();
 		void RecordBackgroundError(const Status& status);
-		void BackgroundCompaction(StopToken stop_token);
-		Status InstallCompactionResults(Compaction* compaction, const std::vector<FileMetaData>& outputs, uint64_t total_bytes);
-		void CompactMemTable(bool remove_obsolete_files = true);
+		void BackgroundCompaction(StopToken stop_token, bool flush, Operations::Guard& guard);
+		void CompactMemTable();
 		Iterator* MakeInputIterator(Compaction* compaction);
-		Status DoCompactionWork(Compaction* compaction, StopToken stop_token, CompactionWorkResult* result);
-		Status WriteLevel0Table(MemTable* mem, VersionEdit* edit, Version* base);
+		Status DoCompactionWork(TableJob& job, StopToken stop_token);
 		Status RecoverLogFiles(const std::vector<uint64_t>& log_numbers);
 		void RemoveObsoleteFiles();
+		void CollectObsoleteFilesLocked();
 		Status NewLogFile();
+		void PrepareNextLogLocked();
 		Status CloseLogFile();
 		// Freeze the oldest-live-snapshot watermark while mutex_ is held.
 		// The returned value must NOT be used outside the compaction path
@@ -249,6 +265,9 @@ namespace prism
 
 		mutable std::shared_mutex mutex_;
 		std::condition_variable_any background_work_finished_signal_;
+		// Protected by mutex_. The coordinator's drain guard retains this DB.
+		InlineJob writer_retry_;
+		FlushPacer flush_pacer_;
 		bool hold_background_compaction_ = false;
 		int background_compaction_start_count_ = 0;
 
@@ -260,11 +279,16 @@ namespace prism
 
 		std::unique_ptr<FileLock> db_lock_;
 
-		// TODO(wal-rotation): Will add retired_wal_guard_ (unique_ptr<LogFileGuard>) and
-		//   retired_wal_number_ (uint64_t) to track the single recovery-live retired WAL slot.
-		//   Invariant: at most one retired recovery-live WAL exists alongside the active log.
+		// The single in-flight group owns this guard during unlocked rotation.
+		// FinishClose waits for the drain guard before touching the log.
 		std::unique_ptr<LogFileGuard> log_file_guard_;
 		uint64_t logfile_number_ = 0;
+
+		// One spare per DB. A reserved number without a guard means that
+		// creation is in flight. The spare receives no writes until adoption.
+		uint64_t spare_log_number_ = 0;
+		std::unique_ptr<LogFileGuard> spare_log_;
+		bool prepare_log_on_commit_ = false;
 
 		MemTable* mem_;
 		MemTable* imm_ = nullptr;
@@ -275,7 +299,19 @@ namespace prism
 		std::vector<SuperVersion*> retired_super_versions_[2];
 		int retired_index_ = 0;
 		std::atomic<std::size_t> point_read_epoch_{ 0 };
-		std::array<std::array<PointReadCounter, kPointReadShardCount>, kPointReadEpochCount> point_read_counters_;
+		// Reuse epoch shards for read admission and drain. A hot read pays
+		// for one guard, even when a close races the acquisition.
+		Operations operations_;
+#ifdef PRISM_RUNTIME_METRICS
+		std::optional<std::chrono::steady_clock::time_point> shutdown_wait_start_;
+		std::chrono::steady_clock::time_point flush_requested_at_;
+		std::chrono::steady_clock::time_point writer_retry_posted_at_;
+#endif
+		std::mutex close_mutex_;
+		std::condition_variable closed_cv_;
+		std::size_t active_iterators_ = 0;
+		std::optional<Status> close_result_;
+		std::vector<CloseCallback> close_waiters_;
 		// sequence_ is the next sequence number to assign to a new write.
 		// VersionSet persists last_sequence (last assigned), so:
 		//   sequence_ == versions_->LastSequence() + 1
@@ -288,7 +324,15 @@ namespace prism
 		InternalKeyComparator internal_comparator_;
 
 		std::unique_ptr<VersionSet> versions_;
+		// Under mutex_. A slot owns its files through publication or rollback.
 		std::set<uint64_t> pending_outputs_;
+		// Files being unlinked, or retained until reopen after ambiguous MANIFEST I/O.
+		std::set<uint64_t> retained_outputs_;
+		std::unique_ptr<TableJob> flush_job_;
+		std::unique_ptr<TableJob> merge_job_;
+		bool installing_version_ = false;
+		bool cleanup_running_ = false;
+		bool cleanup_requested_ = false;
 		AsyncRuntime* runtime_;
 		std::unique_ptr<AsyncWalWriter> async_wal_writer_;
 		std::unique_ptr<CompactionController> compaction_controller_;

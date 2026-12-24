@@ -8,7 +8,6 @@
 #include "status.h"
 #include "write_batch.h"
 
-#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <exception>
@@ -23,6 +22,8 @@ namespace prism
 	class AsyncRuntime;
 
 	class AsyncGetOp;
+	class AsyncCloseOp;
+	class DBImpl;
 
 	// AsyncDB: Asynchronous wrapper around the database handle.
 	//
@@ -52,6 +53,9 @@ namespace prism
 		// The AsyncDB handle is move-only; outstanding operations pin internal state.
 		static AsyncOp<Result<AsyncDB>> OpenAsync(AsyncRuntime& runtime, const Options& options, std::string dbname);
 
+		// Starts at co_await. Concurrent callers join the same close.
+		AsyncCloseOp CloseAsync();
+
 		AsyncWriteOp PutAsync(const WriteOptions& options, std::string key, std::string value);
 
 		AsyncGetOp GetAsync(ReadOptions options, std::string key);
@@ -59,6 +63,7 @@ namespace prism
 		AsyncWriteOp WriteAsync(const WriteOptions& options, WriteBatch batch);
 		// Captures a cheap-copy Snapshot handle that can be stored by value in
 		// the snapshot_handle field on ReadOptions for later async reads.
+		// Returns an empty handle once shutdown starts.
 		Snapshot CaptureSnapshot();
 
 	private:
@@ -72,11 +77,50 @@ namespace prism
 		SharedState* state_ = nullptr;
 	};
 
+	class AsyncCloseOp
+	{
+	public:
+		AsyncCloseOp ResumeOn(ResumeTarget target) && noexcept
+		{
+			target_ = target;
+			return std::move(*this);
+		}
+
+		AsyncCloseOp(AsyncCloseOp&&) noexcept = default;
+		AsyncCloseOp& operator=(AsyncCloseOp&&) noexcept = default;
+		AsyncCloseOp(const AsyncCloseOp&) = delete;
+		AsyncCloseOp& operator=(const AsyncCloseOp&) = delete;
+
+		struct Awaiter
+		{
+			std::shared_ptr<DBImpl> db;
+			Status result;
+			Continuation continuation;
+			bool await_ready() const noexcept { return false; }
+			bool await_suspend(std::coroutine_handle<> handle);
+			Status await_resume() { return std::move(result); }
+		};
+
+		Awaiter operator co_await() && noexcept { return { std::move(db_), {}, Continuation(target_) }; }
+
+	private:
+		friend class AsyncDB;
+		explicit AsyncCloseOp(std::shared_ptr<DBImpl> db) : db_(std::move(db)) {}
+		std::shared_ptr<DBImpl> db_;
+		ResumeTarget target_;
+	};
+
 	// The request pins the DB as soon as GetAsync returns. The snapshot and
 	// data are read lazily at co_await, even if the AsyncDB handle is gone.
 	class AsyncGetOp
 	{
 	public:
+		AsyncGetOp ResumeOn(ResumeTarget target) && noexcept
+		{
+			target_ = target;
+			return std::move(*this);
+		}
+
 		struct Awaiter;
 		AsyncGetOp(AsyncGetOp&&) noexcept = default;
 		AsyncGetOp& operator=(AsyncGetOp&&) noexcept = default;
@@ -96,6 +140,7 @@ namespace prism
 		std::unique_ptr<AsyncDB::SharedState, ReleaseRead> owner_;
 		ReadOptions options_;
 		std::string key_;
+		ResumeTarget target_;
 	};
 
 	// The coroutine frame owns the result and handshake. As with AsyncOp,
@@ -108,16 +153,14 @@ namespace prism
 		Result<std::string> await_resume();
 
 	private:
-		enum class Phase { kStarting, kSuspended, kCompleted };
 		void Run();
 		void Finish();
 
 		AsyncGetOp request_;
 		std::optional<Result<std::string>> result_;
 		std::exception_ptr exception_;
-		std::coroutine_handle<> continuation_;
+		Continuation continuation_;
 		std::chrono::steady_clock::time_point start_; // Used only by runtime metrics.
-		std::atomic<Phase> phase_{ Phase::kStarting };
 	};
 }
 

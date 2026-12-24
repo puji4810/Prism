@@ -236,6 +236,45 @@ namespace prism
 		DBImpl* impl_ = nullptr;
 	};
 
+	TEST_F(CompactionExecutionTest, TransitiveOverlapMustNotExposeAnOlderL0Value)
+	{
+		Open(Options{ });
+		SetSequence(4);
+		AddTableFileLocked(0, { Entry{ "zz", 1, kTypeValue, "padding" } });
+		AddTableFileLocked(0, { Entry{ "a", 2, kTypeValue, "a" }, Entry{ "f", 3, kTypeValue, "old" } });
+		ReadOptions snapshot;
+		snapshot.snapshot_handle = impl_->CaptureSnapshot();
+		SetSequence(8);
+		AddTableFileLocked(0, { Entry{ "f", 4, kTypeValue, "new" }, Entry{ "p", 5, kTypeValue, "p" } });
+		AddTableFileLocked(0, { Entry{ "m", 6, kTypeValue, "m" }, Entry{ "z", 7, kTypeValue, "z" } });
+
+		// The newest [m,z] overlaps [f,p], which extends the input range to [a,f].
+		ASSERT_EQ(impl_->Get("f").value_or("missing"), "new");
+		ASSERT_TRUE(RunPickedCompaction().ok());
+		EXPECT_EQ(impl_->Get("f").value_or("missing"), "new");
+		EXPECT_EQ(impl_->Get(snapshot, "f").value_or("missing"), "old");
+		EXPECT_EQ(impl_->TEST_NumLevelFiles(0), 1);
+	}
+
+	TEST_F(CompactionExecutionTest, BinaryPrefixMustNotResurrectADeletedL1Value)
+	{
+		Open(Options{ });
+		SetSequence(9);
+		AddTableFileLocked(1, { Entry{ "a", 1, kTypeValue, "old" } });
+		AddTableFileLocked(0, { Entry{ "zz", 2, kTypeValue, "padding" } });
+		AddTableFileLocked(0, { Entry{ "zzz", 3, kTypeValue, "padding" } });
+		AddTableFileLocked(0, { Entry{ "a", 4, kTypeDeletion, "" }, Entry{ "b", 5, kTypeValue, "b" } });
+		AddTableFileLocked(0, { Entry{ std::string("a\0", 2), 6, kTypeValue, "binary" }, Entry{ "z", 7, kTypeValue, "z" } });
+
+		auto before = impl_->Get("a");
+		ASSERT_FALSE(before);
+		ASSERT_TRUE(before.error().IsNotFound());
+		ASSERT_TRUE(RunPickedCompaction().ok());
+		auto after = impl_->Get("a");
+		ASSERT_FALSE(after) << "resurrected " << *after;
+		EXPECT_TRUE(after.error().IsNotFound());
+	}
+
 	TEST_F(CompactionExecutionTest, MergesInputsWithoutDroppingTombstones)
 	{
 		Options options;

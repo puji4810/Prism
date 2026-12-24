@@ -11,6 +11,7 @@
 #include <semaphore>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace prism;
 using namespace std::chrono_literals;
@@ -187,4 +188,105 @@ TEST_F(ShutdownQuiescenceTest, NoCompactionLeakAfterShutdown)
 	EXPECT_EQ(value.value(), "shutdown");
 
 	std::filesystem::remove_all("test_no_compaction_leak_after_shutdown", ec);
+}
+
+TEST_F(ShutdownQuiescenceTest, AdmissionClosesOnceAcrossConcurrentReleases)
+{
+	OperationScope<4> scope;
+	auto last = scope.TryEnter(0);
+	std::atomic<int> completed{ 0 };
+	std::vector<std::jthread> workers;
+	std::binary_semaphore go(0);
+	for (size_t i = 0; i < 12; ++i)
+	{
+		workers.emplace_back([&, guard = scope.TryEnter(i % 4)]() mutable {
+			go.acquire();
+			go.release();
+			guard.Reset();
+		});
+	}
+	go.release();
+	scope.CloseAdmission([&] { ++completed; });
+	for (size_t i = 0; i < 4; ++i)
+		EXPECT_FALSE(scope.TryEnter(i));
+	workers.clear();
+	EXPECT_EQ(completed.load(), 0);
+	auto moved = std::move(last);
+	EXPECT_FALSE(last);
+	moved.Reset();
+	EXPECT_EQ(completed.load(), 1);
+}
+
+TEST_F(ShutdownQuiescenceTest, ActiveIteratorLeavesDatabaseOpenAndSnapshotDoesNotBlockClose)
+{
+	const char* path = "test_close_handle";
+	std::filesystem::remove_all(path);
+	auto db = Database::Open(path);
+	ASSERT_TRUE(db);
+	ASSERT_TRUE(db->Put("key", "old").ok());
+	ReadOptions options;
+	options.snapshot_handle = db->CaptureSnapshot();
+	auto iter = db->NewIterator(options);
+	EXPECT_TRUE(db->Close().IsBusy());
+	ASSERT_TRUE(db->Put("key", "new").ok());
+	iter->SeekToFirst();
+	ASSERT_TRUE(iter->Valid());
+	EXPECT_EQ(iter->value().ToString(), "old");
+	iter.reset();
+
+	EXPECT_TRUE(db->Close().ok());
+	EXPECT_TRUE(db->Close().ok());
+	auto read = db->Get("key");
+	ASSERT_FALSE(read);
+	EXPECT_TRUE(read.error().IsShutdown());
+	EXPECT_TRUE(db->Delete("key").IsShutdown());
+	EXPECT_TRUE(db->Write(WriteBatch{ }).IsShutdown());
+	EXPECT_TRUE(db->NewIterator({ })->status().IsShutdown());
+	auto reopened = Database::Open(path);
+	ASSERT_TRUE(reopened);
+	EXPECT_EQ(reopened->Get("key").value(), "new");
+	EXPECT_TRUE(reopened->Close().ok());
+	std::filesystem::remove_all(path);
+}
+
+TEST_F(ShutdownQuiescenceTest, IteratorPinsEngineBeyondHandleLifetime)
+{
+	const char* path = "test_iterator_pin";
+	std::filesystem::remove_all(path);
+	std::unique_ptr<Iterator> iter;
+	{
+		auto db = Database::Open(path);
+		ASSERT_TRUE(db);
+		ASSERT_TRUE(db->Put("key", "value").ok());
+		iter = db->NewIterator({ });
+	}
+	iter->SeekToFirst();
+	ASSERT_TRUE(iter->Valid());
+	EXPECT_EQ(iter->value().ToString(), "value");
+	iter.reset();
+	EXPECT_TRUE(Database::Open(path));
+	std::filesystem::remove_all(path);
+}
+
+TEST_F(ShutdownQuiescenceTest, CloseWakesWriteWaitingForImmutableTable)
+{
+	const char* path = "test_close_waiting_writer";
+	std::filesystem::remove_all(path);
+	Options options;
+	options.create_if_missing = true;
+	options.write_buffer_size = 128;
+	auto opened = DBImpl::OpenInternal(options, path);
+	ASSERT_TRUE(opened);
+	auto db = std::move(*opened);
+	db->TEST_HoldBackgroundCompaction(true);
+	FillUntilImmutable(db.get(), "waiting");
+	ASSERT_TRUE(WaitUntil([&] { return db->TEST_BackgroundCompactionStartCount() > 0; }, 5s));
+	Status result;
+	std::jthread writer([&] { result = db->Put("blocked", "value"); });
+	EXPECT_TRUE(WaitUntil([&] { return db->TEST_WriterParked(); }, 5s));
+	EXPECT_TRUE(db->TEST_HasWriteDrain());
+	EXPECT_TRUE(db->Close().ok());
+	writer.join();
+	EXPECT_TRUE(result.IsShutdown()) << result.ToString();
+	std::filesystem::remove_all(path);
 }

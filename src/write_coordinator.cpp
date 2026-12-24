@@ -26,34 +26,19 @@ namespace prism
 		blocking_wait->cv.wait(lock, [this] { return blocking_wait->done; });
 	}
 
-	bool WriteRequestState::TrySuspend() noexcept
-	{
-		int expected = kSubmitting;
-		return state.compare_exchange_strong(expected, kSuspended, std::memory_order_acq_rel, std::memory_order_acquire);
-	}
-
-	void WriteRequestState::Complete(Status completion_status)
+	bool WriteRequestState::Publish(Status completion_status)
 	{
 		status = std::move(completion_status);
 		if (blocking_wait != nullptr)
 		{
-			{
-				std::lock_guard lock(blocking_wait->mutex);
-				blocking_wait->done = true;
-			}
+			// The waiter owns both the request and its CV on its stack.
+			std::lock_guard lock(blocking_wait->mutex);
+			blocking_wait->done = true;
 			blocking_wait->cv.notify_one();
-			return;
+			return false;
 		}
 
-		int expected = kSubmitting;
-		if (state.compare_exchange_strong(expected, kCompleted, std::memory_order_acq_rel, std::memory_order_acquire))
-		{
-			return;
-		}
-		if (expected == kSuspended && continuation)
-		{
-			continuation.resume();
-		}
+		return continuation.Publish();
 	}
 
 	AsyncWriteOp::AsyncWriteOp(WriteCoordinator& coordinator, WriteOptions options, WriteBatch batch)
@@ -117,9 +102,9 @@ namespace prism
 
 	bool AsyncWriteOp::Awaiter::await_suspend(std::coroutine_handle<> handle)
 	{
-		state->continuation = handle;
+		state->continuation.Start(handle, coordinator->executor_.DefaultResumePool());
 		coordinator->Enqueue(state.get());
-		return state->TrySuspend();
+		return state->continuation.TrySuspend();
 	}
 
 	Status AsyncWriteOp::Awaiter::await_resume() { return std::move(state->status); }
@@ -160,27 +145,36 @@ namespace prism
 	void WriteCoordinator::Enqueue(WriteRequestState* request)
 	{
 		bool should_schedule = false;
-		bool reject = false;
+		Status rejection;
+		const auto bytes = request->batch.ApproximateSize();
+		const auto byte_limit = db_.options_.max_queued_write_bytes;
 		{
 			std::lock_guard lock(mutex_);
-			if (shutting_down_)
+			if (db_.shutting_down_.load(std::memory_order_acquire))
 			{
-				reject = true;
+				rejection = Status::Shutdown();
+			}
+			else if (drain_
+			    && (queue_.size() >= db_.options_.max_queued_writes || bytes > byte_limit || queued_bytes_ > byte_limit - bytes))
+			{
+				rejection = Status::Busy("write queue full");
 			}
 			else
 			{
 				queue_.push_back(request);
-				if (!drain_scheduled_ && !group_in_flight_)
+				queued_bytes_ += bytes;
+				if (!drain_)
 				{
-					drain_scheduled_ = true;
+					drain_ = db_.operations_.TryEnter(DBImpl::kWriteSlot);
+					assert(drain_);
 					should_schedule = true;
 				}
 			}
 		}
 
-		if (reject)
+		if (!rejection.ok())
 		{
-			request->Complete(Status::IOError("database shutting down"));
+			request->Publish(std::move(rejection)); // Still submitting or blocking.
 			return;
 		}
 		if (should_schedule)
@@ -189,16 +183,10 @@ namespace prism
 		}
 	}
 
-	std::vector<WriteRequestState*> WriteCoordinator::SelectGroupLocked()
+	void WriteCoordinator::FillGroupLocked(std::vector<WriteRequestState*>& group, std::size_t bytes, std::size_t limit)
 	{
-		std::vector<WriteRequestState*> group;
-		if (queue_.empty())
-		{
-			return group;
-		}
-
-		const bool sync = queue_.front()->options.sync;
-		std::size_t total_bytes = 0;
+		assert(!queue_.empty());
+		const bool sync = (group.empty() ? queue_.front() : group.front())->options.sync;
 		// TODO(write-group-policy): Consider allowing sync=false requests immediately
 		// behind a sync=true group to piggyback on the same fsync. This requires clearly
 		// documenting durability semantics and proving that it does not reorder visible
@@ -212,40 +200,92 @@ namespace prism
 			}
 
 			const std::size_t request_bytes = request->batch.ApproximateSize();
-			if (!group.empty() && total_bytes + request_bytes > kMaxGroupBytes)
+			if (!group.empty() && (bytes >= limit || request_bytes > limit - bytes))
 			{
 				break;
 			}
 
-			total_bytes += request_bytes;
+			bytes += request_bytes;
 			group.push_back(request);
 			queue_.pop_front();
+			queued_bytes_ -= request_bytes;
 		}
-		return group;
+	}
+
+	void WriteCoordinator::RefillAfterSlowdown(std::vector<WriteRequestState*>& group)
+	{
+		// The timer owns an unreserved group. Only this retry may extend it.
+		assert(!group.empty());
+		if (group.size() >= kMaxGroupRequests)
+			return;
+		std::size_t bytes = 0;
+		for (const auto* request : group)
+		{
+			bytes += request->batch.ApproximateSize();
+			if (bytes >= kSlowdownGroupBytes)
+				return;
+		}
+
+		std::lock_guard lock(mutex_);
+		assert(group_in_flight_ && drain_);
+		if (queue_.empty() || group.size() + queue_.size() < kMinSlowdownBacklog || db_.shutting_down_.load(std::memory_order_acquire))
+			return;
+#ifdef PRISM_RUNTIME_METRICS
+		const auto before = group.size();
+		const auto queued = queued_bytes_;
+#endif
+		FillGroupLocked(group, bytes, kSlowdownGroupBytes);
+#ifdef PRISM_RUNTIME_METRICS
+		if (group.size() > before)
+		{
+			auto& metrics = RuntimeMetrics::Instance();
+			metrics.write_refill_count.fetch_add(1, std::memory_order_relaxed);
+			metrics.write_refill_requests.fetch_add(group.size() - before, std::memory_order_relaxed);
+			metrics.write_refill_bytes.fetch_add(queued - queued_bytes_, std::memory_order_relaxed);
+		}
+#endif
 	}
 
 	void WriteCoordinator::Drain()
 	{
 		std::vector<WriteRequestState*> group;
+		DBImpl::Operations::Guard finished;
 		{
 			std::lock_guard lock(mutex_);
-			if (group_in_flight_)
+			assert(drain_ && !group_in_flight_);
+			if (queue_.empty() || db_.shutting_down_.load(std::memory_order_acquire))
 			{
+				finished = std::move(drain_);
 				return;
 			}
-			if (queue_.empty())
-			{
-				drain_scheduled_ = false;
-				idle_cv_.notify_all();
-				return;
-			}
-			group = SelectGroupLocked();
+			FillGroupLocked(group, 0, kMaxGroupBytes);
 			group_in_flight_ = true;
 		}
 
+		PlanGroup(std::move(group), DBImpl::WriteAttempt::Initial);
+	}
+
+	void WriteCoordinator::PlanGroup(std::vector<WriteRequestState*> group, DBImpl::WriteAttempt attempt)
+	{
 		WriteBatch merged;
 		DBImpl::WritePlan plan;
-		Status s = db_.PlanWriteGroupForCoordinator(group, &merged, &plan);
+		auto result = db_.PlanWriteGroupForCoordinator(group, &merged, &plan, attempt);
+		if (!result)
+			return;
+		if (attempt == DBImpl::WriteAttempt::Rotate)
+		{
+			// Return the reservation to the serial lane. Even an immediately
+			// completed append must wait for StartGroup to release its plan.
+			executor_.Submit([this, group = std::move(group), status = std::move(*result), plan = std::move(plan)]() mutable {
+				StartGroup(std::move(group), std::move(status), std::move(plan));
+			});
+			return;
+		}
+		StartGroup(std::move(group), std::move(*result), std::move(plan));
+	}
+
+	void WriteCoordinator::StartGroup(std::vector<WriteRequestState*> group, Status s, DBImpl::WritePlan&& plan)
+	{
 #ifdef PRISM_RUNTIME_METRICS
 		RuntimeMetrics::Instance().write_groups_completed.fetch_add(1, std::memory_order_relaxed);
 		RuntimeMetrics::Instance().write_group_requests_total.fetch_add(group.size(), std::memory_order_relaxed);
@@ -258,8 +298,9 @@ namespace prism
 			// called below to start the next WAL before completing the prior group
 			// without allowing a later failed group to complete first.
 			executor_.Submit([this, group = std::move(group), status = std::move(s)]() mutable {
+				PublishGroup(group, status);
 				const bool should_continue = FinishGroup();
-				CompleteGroup(std::move(group), std::move(status));
+				ResumeGroup(group);
 				if (should_continue)
 				{
 					Drain();
@@ -270,74 +311,76 @@ namespace prism
 
 		auto plan_state = std::make_shared<DBImpl::WritePlan>(std::move(plan));
 		db_.StartWritePlanForCoordinator(*plan_state, [this, group = std::move(group), plan_state](Status wal_status) mutable {
-			executor_.Submit([this, group = std::move(group), plan_state, wal_status = std::move(wal_status)]() mutable {
-				Status group_status = std::move(wal_status);
-				if (group_status.ok())
-				{
-					group_status = db_.CommitWriteGroupForCoordinator(group, *plan_state);
-				}
-				else
-				{
-					db_.RecordWriteFailureForCoordinator(group_status);
-				}
-				const bool should_continue = FinishGroup();
-				if (should_continue)
-				{
-					// Reserve and submit the next WAL group before resuming up to
-					// kMaxGroupRequests client coroutines. Their continuation work then
-					// overlaps the next append instead of leaving the WAL lane idle.
-					Drain();
-				}
-				CompleteGroup(std::move(group), std::move(group_status));
-			});
+			executor_.Submit(
+			    [this, group = std::move(group), plan_state = std::move(plan_state), wal_status = std::move(wal_status)]() mutable {
+				    Status group_status = std::move(wal_status);
+				    if (group_status.ok())
+				    {
+					    group_status = db_.CommitWriteGroupForCoordinator(*plan_state);
+				    }
+				    else
+				    {
+					    db_.RecordWriteFailureForCoordinator(group_status);
+				    }
+				    // Release the captured memtable before reporting quiescence.
+				    plan_state.reset();
+				    PublishGroup(group, group_status);
+				    const bool should_continue = FinishGroup();
+				    if (should_continue)
+				    {
+					    // Reserve and submit the next WAL group before resuming up to
+					    // kMaxGroupRequests client coroutines. Their continuation work then
+					    // overlaps the next append instead of leaving the WAL lane idle.
+					    Drain();
+				    }
+				    ResumeGroup(group);
+			    });
 		});
 	}
 
-	void WriteCoordinator::CompleteGroup(std::vector<WriteRequestState*> group, Status status)
+	// Publish the entire group under the drain guard. Only suspended frames
+	// survive publication. A blocking waiter can already have left its stack.
+	void WriteCoordinator::PublishGroup(std::vector<WriteRequestState*>& group, const Status& status)
 	{
-		for (WriteRequestState* request : group)
-		{
-			request->Complete(request->status.ok() ? status : request->status);
-		}
+		std::erase_if(group, [&](WriteRequestState* request) { return !request->Publish(status); });
+	}
+
+	// Requires no coordinator or DB access. Resuming can drop the last handle.
+	void WriteCoordinator::ResumeGroup(const std::vector<WriteRequestState*>& group)
+	{
+		const bool grouped = group.size() > 1;
+		for (auto* request : group)
+			request->continuation.Dispatch(grouped);
 	}
 
 	bool WriteCoordinator::FinishGroup()
 	{
-		bool should_continue = false;
+		DBImpl::Operations::Guard finished;
 		{
 			std::lock_guard lock(mutex_);
 			group_in_flight_ = false;
-			if (!queue_.empty() && !shutting_down_)
-			{
-				should_continue = true;
-			}
-			else
-			{
-				drain_scheduled_ = false;
-			}
-			idle_cv_.notify_all();
+			if (!queue_.empty() && !db_.shutting_down_.load(std::memory_order_acquire))
+				return true;
+			finished = std::move(drain_);
 		}
-
-		return should_continue;
+		return false;
 	}
 
-	void WriteCoordinator::Shutdown()
+	void WriteCoordinator::StopAdmission()
 	{
 		std::vector<WriteRequestState*> queued;
 		{
-			std::unique_lock lock(mutex_);
-			shutting_down_ = true;
-			while (!queue_.empty())
-			{
-				queued.push_back(queue_.front());
-				queue_.pop_front();
-			}
-			drain_scheduled_ = group_in_flight_;
+			std::lock_guard lock(mutex_);
+			assert(db_.shutting_down_.load(std::memory_order_acquire));
+			queued.assign(queue_.begin(), queue_.end());
+			queue_.clear();
+			queued_bytes_ = 0;
+			// A posted Drain still owns its guard even if the queue is empty.
 		}
-
-		CompleteGroup(std::move(queued), Status::IOError("database shutting down"));
-
-		std::unique_lock lock(mutex_);
-		idle_cv_.wait(lock, [this] { return !group_in_flight_; });
+		if (queued.empty())
+			return;
+		PublishGroup(queued, Status::Shutdown());
+		if (!queued.empty())
+			executor_.Submit([queued = std::move(queued)] { ResumeGroup(queued); });
 	}
 } // namespace prism

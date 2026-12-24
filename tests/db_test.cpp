@@ -902,14 +902,7 @@ TEST_F(DBTest, SnapshotSurvivesFlushAndCompactionUntilRelease)
 	// Use a very small write buffer so that the ~200 filler writes force multiple memtable flushes.
 	Options options;
 	options.create_if_missing = true;
-	// Prism's Arena allocates a 4104-byte HEAD node for every fresh SkipList,
-	// which already exceeds the 4096-byte limit and causes every write — including
-	// the sync-barrier below — to overflow immediately.  Using 8192 (2 × block)
-	// keeps the HEAD-node footprint inside the limit while still triggering ~3
-	// automatic L0 flushes across 200 filler entries (one every ~62 entries when
-	// the second Arena block is allocated).  That keeps the compaction score below
-	// 1 so no SST-compaction BGWork is queued, which ensures the background thread
-	// is fully idle by the time TEST_RunBackgroundCompactionOnce is called.
+	// Allow room beyond the fresh arena block while forcing several flushes.
 	options.write_buffer_size = 4096 * 2; // 8 KiB — must exceed the 4104-byte Arena HEAD-node footprint
 
 	auto open_result = DBImpl::OpenInternal(options, "test_db");
@@ -930,14 +923,9 @@ TEST_F(DBTest, SnapshotSurvivesFlushAndCompactionUntilRelease)
 		ASSERT_TRUE(db->Put("fill_" + std::to_string(i), filler_value).ok());
 	}
 
-	// Sync barrier: a single small write blocks inside MakeRoomForWrite while
-	// imm_ != nullptr, so it cannot return until any in-flight automatic flush
-	// has fully finished (background thread signalled + imm_ cleared).
-	// Without this, the last filler write may have scheduled a background
-	// compaction that is still holding the mutex inside WriteLevel0Table when
-	// TEST_RunBackgroundCompactionOnce tries to compact the same imm_ — a race
-	// that leads to a null-deref in MemTable::Unref().
-	ASSERT_TRUE(db->Put("sync_barrier", "x").ok());
+	// A successful write can overlap a flush. Wait for the background
+	// controller to finish before driving compaction manually.
+	ASSERT_TRUE(WaitUntil([&] { return !db->TEST_HasInFlightCompaction() && !db->TEST_HasImmutableMemTable(); }, std::chrono::seconds(5)));
 
 	// 4. Drive background compaction up to 8 times to push data through levels.
 	for (int i = 0; i < 8; ++i)

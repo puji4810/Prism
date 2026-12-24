@@ -57,39 +57,25 @@ namespace prism
 
 		void UnrefOperation(std::size_t shard_index)
 		{
-			auto& shard = read_refs_[shard_index];
-			const uint32_t previous = shard.state.fetch_sub(1, std::memory_order_release);
-			assert((previous & kReadRefReleased) == 0);
+			// Only the last read of a sealed shard releases its pin. Do not
+			// touch the owner after dropping a reference to an open shard.
+			const auto previous = read_refs_[shard_index].state.fetch_sub(1, std::memory_order_acq_rel);
 			assert((previous & kReadRefCountMask) > 0);
-			if ((previous & kReadRefCountMask) == 1 && owner_released_.load(std::memory_order_acquire))
-			{
-				ReleaseReadShard(shard);
-			}
+			if (previous == kReadRefReleased + 1)
+				Unref();
 		}
 
 		void ReleaseOwner()
 		{
-			owner_released_.store(true, std::memory_order_release);
 			for (auto& shard : read_refs_)
 			{
-				ReleaseReadShard(shard);
+				if (shard.state.fetch_or(kReadRefReleased, std::memory_order_acq_rel) == 0)
+					Unref();
 			}
 			Unref();
 		}
 
-	private:
-		void ReleaseReadShard(ReadRefShard& shard)
-		{
-			uint32_t expected = 0;
-			if (shard.state.compare_exchange_strong(expected, kReadRefReleased, std::memory_order_acq_rel, std::memory_order_acquire))
-			{
-				Unref();
-			}
-		}
-
-	public:
 		std::atomic<uint32_t> refs_{ static_cast<uint32_t>(1 + kReadRefShardCount) };
-		std::atomic<bool> owner_released_{ false };
 		std::array<ReadRefShard, kReadRefShardCount> read_refs_;
 		AsyncRuntime* runtime_;
 		Database db_;
@@ -108,28 +94,23 @@ namespace prism
 
 	AsyncGetOp::Awaiter::Awaiter(AsyncGetOp&& request) noexcept
 	    : request_(std::move(request))
+	    , continuation_(request_.target_)
 	{
 	}
 
 	bool AsyncGetOp::Awaiter::await_suspend(std::coroutine_handle<> handle)
 	{
-		continuation_ = handle;
 #ifdef PRISM_RUNTIME_METRICS
 		start_ = std::chrono::steady_clock::now();
 #endif
 		auto& runtime = *request_.owner_->runtime_;
-		if (runtime.IsCurrentWorker())
-		{
-			// A client continuing from a write or open must leave the dedicated
-			// worker even if the CPU worker completes before Submit returns.
-			phase_.store(Phase::kSuspended, std::memory_order_release);
+		const bool dedicated = AsyncRuntime::IsDedicatedWorker();
+		continuation_.Start(handle, &runtime.CpuExecutor(), !dedicated);
+		if (dedicated)
 			runtime.CpuExecutor().Submit([this] { Run(); });
-			return true;
-		}
-
-		Run();
-		auto expected = Phase::kStarting;
-		return phase_.compare_exchange_strong(expected, Phase::kSuspended, std::memory_order_acq_rel);
+		else
+			Run();
+		return continuation_.TrySuspend();
 	}
 
 	void AsyncGetOp::Awaiter::Run()
@@ -137,8 +118,8 @@ namespace prism
 		try
 		{
 			auto& owner = *request_.owner_;
-			owner.db_.impl_->GetAsyncCallback(*owner.runtime_, std::move(request_.options_), request_.key_,
-			    [this](Result<std::string> result) {
+			owner.db_.impl_->GetAsyncCallback(
+			    *owner.runtime_, std::move(request_.options_), request_.key_, [this](Result<std::string> result) {
 				    result_.emplace(std::move(result));
 				    Finish();
 			    });
@@ -159,8 +140,7 @@ namespace prism
 		    std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count(), std::memory_order_relaxed);
 		metrics.get_async_db_op_count.fetch_add(1, std::memory_order_relaxed);
 #endif
-		if (phase_.exchange(Phase::kCompleted, std::memory_order_acq_rel) == Phase::kSuspended)
-			continuation_.resume();
+		continuation_.Complete();
 	}
 
 	Result<std::string> AsyncGetOp::Awaiter::await_resume()
@@ -213,15 +193,29 @@ namespace prism
 		});
 	}
 
+	AsyncCloseOp AsyncDB::CloseAsync() { return AsyncCloseOp(state_->db_.impl_); }
+
+	bool AsyncCloseOp::Awaiter::await_suspend(std::coroutine_handle<> handle)
+	{
+		continuation.Start(handle, &db->runtime_->CpuExecutor());
+		auto immediate = db->StartClose([this](Status status) {
+			result = std::move(status);
+			continuation.Complete();
+		});
+		if (immediate)
+		{
+			result = std::move(*immediate);
+			continuation.Complete();
+		}
+		return continuation.TrySuspend();
+	}
+
 	AsyncWriteOp AsyncDB::PutAsync(const WriteOptions& options, std::string key, std::string value)
 	{
 		return WriteAsync(options, WriteBatchInternal::SinglePut(key, value));
 	}
 
-	AsyncGetOp AsyncDB::GetAsync(ReadOptions options, std::string key)
-	{
-		return AsyncGetOp(state_, std::move(options), std::move(key));
-	}
+	AsyncGetOp AsyncDB::GetAsync(ReadOptions options, std::string key) { return AsyncGetOp(state_, std::move(options), std::move(key)); }
 
 	AsyncWriteOp AsyncDB::DeleteAsync(const WriteOptions& options, std::string key)
 	{

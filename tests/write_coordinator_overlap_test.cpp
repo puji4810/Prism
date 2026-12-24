@@ -1,6 +1,7 @@
 #include "../src/async_runtime.h"
 
 #include "asyncdb.h"
+#include "db.h"
 #include "coro_task.h"
 #include "env.h"
 #include "filename.h"
@@ -25,6 +26,7 @@ namespace
 	struct WalOverlapControl
 	{
 		std::atomic<int> append_count{ 0 };
+		bool fail_close = false;
 		std::binary_semaphore first_append_started{ 0 };
 		std::binary_semaphore allow_first_append{ 0 };
 		std::binary_semaphore second_append_started{ 0 };
@@ -54,7 +56,11 @@ namespace
 			return target_->Append(data);
 		}
 
-		Status Close() override { return target_->Close(); }
+		Status Close() override
+		{
+			auto status = target_->Close();
+			return control_->fail_close ? Status::IOError("injected WAL close failure") : status;
+		}
 		Status Flush() override { return target_->Flush(); }
 		Status Sync() override { return target_->Sync(); }
 		int FileDescriptor() const noexcept override { return -1; }
@@ -256,3 +262,55 @@ TEST(WriteCoordinatorOverlapTest, AppliesOneMergedBatchPerWriteGroup)
 	std::filesystem::remove_all(kDbName, cleanup_error);
 }
 #endif
+
+TEST(WriteCoordinatorOverlapTest, CloseRejectsQueueAndJoinsWalBeforeReportingCloseError)
+{
+	using namespace std::chrono_literals;
+	const char* path = "test_close_during_wal";
+	std::filesystem::remove_all(path);
+	WalOverlapControl control;
+	control.fail_close = true;
+	WalOverlapEnv env(Env::Default(), control);
+	CpuThreadPool scheduler(1);
+	AsyncRuntime runtime(scheduler, { .blocking_io_threads = 1 });
+	Options options;
+	options.create_if_missing = true;
+	options.env = &env;
+	auto open = [](AsyncRuntime& runtime, Options options, const char* name) -> Task<Result<AsyncDB>> {
+		co_return co_await AsyncDB::OpenAsync(runtime, options, name);
+	};
+	auto db = open(runtime, options, path).SyncWait();
+	ASSERT_TRUE(db);
+	auto put = [](AsyncDB& db, const char* key) -> Task<Status> {
+		WriteOptions options;
+		options.sync = true;
+		co_return co_await db.PutAsync(options, key, "value");
+	};
+	auto close = [](AsyncDB& db) -> Task<Status> { co_return co_await db.CloseAsync(); };
+	auto first = put(*db, "committing");
+	bool started = control.first_append_started.try_acquire_for(5s);
+	auto queued = put(*db, "queued");
+	auto a = close(*db);
+	auto b = close(*db);
+	auto rejected = queued.SyncWaitFor(2s);
+	auto early = a.SyncWaitFor(20ms);
+	control.allow_first_append.release();
+	EXPECT_TRUE(started);
+	EXPECT_TRUE(rejected && rejected->IsShutdown());
+	if (!rejected)
+		queued.SyncWait();
+	EXPECT_FALSE(early);
+	EXPECT_TRUE(first.SyncWait().ok());
+	auto result = early ? *early : a.SyncWait();
+	EXPECT_TRUE(result.IsIOError());
+	EXPECT_EQ(b.SyncWait().ToString(), result.ToString());
+	EXPECT_EQ(close(*db).SyncWait().ToString(), result.ToString());
+	EXPECT_EQ(control.append_count.load(), 1);
+	auto reopened = Database::Open(path);
+	ASSERT_TRUE(reopened);
+	EXPECT_EQ(reopened->Get("committing").value(), "value");
+	auto missing = reopened->Get("queued");
+	EXPECT_TRUE(!missing && missing.error().IsNotFound());
+	EXPECT_TRUE(reopened->Close().ok());
+	std::filesystem::remove_all(path);
+}

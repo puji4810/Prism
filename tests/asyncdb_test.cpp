@@ -6,7 +6,10 @@
 
 #include <filesystem>
 #include <functional>
+#include <future>
+#include <semaphore>
 #include <thread>
+#include <vector>
 #include <gtest/gtest.h>
 
 #include "coro_task.h"
@@ -196,7 +199,7 @@ TEST_F(AsyncDBTest, PointReadsFinishInlineAndUseTheSnapshotAtAwait)
 	ASSERT_TRUE(sync.Put(key, "before").ok());
 	ReadOptions snapshot;
 	snapshot.snapshot_handle = db.CaptureSnapshot();
-	auto latest = db.GetAsync({}, key);
+	auto latest = db.GetAsync({ }, key);
 	ASSERT_TRUE(sync.Delete(key).ok());
 
 	auto read = [](AsyncGetOp op) -> Task<Result<std::string>> {
@@ -212,7 +215,7 @@ TEST_F(AsyncDBTest, PointReadsFinishInlineAndUseTheSnapshotAtAwait)
 	ASSERT_TRUE(old.has_value());
 	EXPECT_EQ(*old, "before");
 	EXPECT_EQ(*old, sync.Get(snapshot, key).value());
-	auto missing = read(db.GetAsync({}, "missing")).SyncWait();
+	auto missing = read(db.GetAsync({ }, "missing")).SyncWait();
 	ASSERT_FALSE(missing.has_value());
 	EXPECT_TRUE(missing.error().IsNotFound());
 }
@@ -364,8 +367,9 @@ TEST_F(AsyncDBTest, SecondColdTableAfterAsyncReadOpensOnBlockingIo)
 		builder.Add(InternalKey("z", 1, kTypeValue).Encode(), "z");
 		ASSERT_TRUE(builder.Finish().ok());
 		ASSERT_TRUE((*file)->Close().ok());
-		ASSERT_TRUE(db->TEST_AddFileToVersion(0, number, builder.FileSize(),
-		    InternalKey("a", 1, kTypeValue), InternalKey("z", 1, kTypeValue)).ok());
+		ASSERT_TRUE(
+		    db->TEST_AddFileToVersion(0, number, builder.FileSize(), InternalKey("a", 1, kTypeValue), InternalKey("z", 1, kTypeValue))
+		        .ok());
 	}
 	env.before_open = [&](const std::string& filename) {
 		if (filename != older_filename)
@@ -393,7 +397,7 @@ TEST_F(AsyncDBTest, SecondColdTableAfterAsyncReadOpensOnBlockingIo)
 
 	// Both blocks are now cached. Replay the same overlapping L0 search
 	// inline and check the synchronous driver selects the same record.
-	env.before_open = {};
+	env.before_open = { };
 	const auto caller = std::this_thread::get_id();
 	std::atomic<bool> inline_hit{ false };
 	db->GetAsyncCallback(runtime, ReadOptions(), "m", [&](Result<std::string> cached) {
@@ -409,7 +413,7 @@ TEST_F(AsyncDBTest, SecondColdTableAfterAsyncReadOpensOnBlockingIo)
 	auto snapshot = db->CaptureSnapshot();
 	ASSERT_TRUE(db->Delete("m").ok());
 	EXPECT_TRUE(db->Get("m").error().IsNotFound());
-	db->GetAsyncCallback(runtime, {}, "m", [&](Result<std::string> deleted) {
+	db->GetAsyncCallback(runtime, { }, "m", [&](Result<std::string> deleted) {
 		EXPECT_TRUE(!deleted && deleted.error().IsNotFound());
 		done.release();
 	});
@@ -706,4 +710,346 @@ TEST_F(AsyncDBTest, SnapshotDestructionAfterDBWrapperTeardownIsSafe)
 		co_return;
 	}(runtime, options);
 	task.SyncWait();
+}
+
+TEST_F(AsyncDBTest, ExplicitCloseRejectsLazyRequestsAndReleasesLock)
+{
+	CpuThreadPool scheduler(1);
+	AsyncRuntime runtime(scheduler, { .blocking_io_threads = 1 });
+	auto run = [](AsyncRuntime& runtime) -> Task<Status> {
+		Options options;
+		options.create_if_missing = true;
+		auto opened = co_await AsyncDB::OpenAsync(runtime, options, "test_async_db");
+		if (!opened)
+			co_return opened.error();
+		auto& db = *opened;
+		auto read = db.GetAsync({ }, "key");
+		auto write = db.PutAsync({ }, "lazy", "value");
+		auto close = db.CloseAsync();
+		EXPECT_TRUE((co_await db.PutAsync({ }, "key", "value")).ok());
+		EXPECT_TRUE((co_await std::move(close)).ok());
+		auto result = co_await std::move(read);
+		EXPECT_TRUE(!result && result.error().IsShutdown());
+		EXPECT_TRUE((co_await std::move(write)).IsShutdown());
+		EXPECT_TRUE((co_await db.DeleteAsync({ }, "key")).IsShutdown());
+		auto reopened = co_await AsyncDB::OpenAsync(runtime, options, "test_async_db");
+		if (!reopened)
+			co_return reopened.error();
+		auto value = co_await reopened->GetAsync({ }, "key");
+		EXPECT_TRUE(value && *value == "value");
+		EXPECT_TRUE((co_await reopened->CloseAsync()).ok());
+		co_return co_await db.CloseAsync();
+	};
+	EXPECT_TRUE(run(runtime).SyncWait().ok());
+}
+
+TEST_F(AsyncDBTest, CloseDrainsColdReadBeforeUnlocking)
+{
+	using namespace std::chrono_literals;
+	// Recover once to turn the WAL into an SST, then reopen with a cold cache.
+	{
+		auto seed = Database::Open("test_async_db");
+		ASSERT_TRUE(seed && seed->Put("key", "value").ok());
+	}
+	ASSERT_TRUE(Database::Open("test_async_db"));
+	NoViewEnv env(Env::Default());
+	std::binary_semaphore started(0), release(0);
+	CpuThreadPool scheduler(1);
+	AsyncRuntime runtime(scheduler, { .blocking_io_threads = 2 });
+	Options options;
+	options.env = &env;
+	auto open = [](AsyncRuntime& runtime, Options options) -> Task<Result<AsyncDB>> {
+		co_return co_await AsyncDB::OpenAsync(runtime, options, "test_async_db");
+	};
+	auto db = open(runtime, options).SyncWait();
+	ASSERT_TRUE(db);
+	env.before_open = [&](const std::string&) {
+		started.release();
+		release.acquire();
+	};
+	auto read = [](AsyncDB& db) -> Task<Result<std::string>> { co_return co_await db.GetAsync({ }, "key"); };
+	auto close = [](AsyncDB& db) -> Task<Status> { co_return co_await db.CloseAsync(); };
+	auto in_flight = read(*db);
+	bool blocked = started.try_acquire_for(5s);
+	auto closing = close(*db);
+	auto rejected = read(*db).SyncWait();
+	auto early = closing.SyncWaitFor(20ms);
+	bool locked = !Database::Open("test_async_db");
+	release.release();
+	auto value = in_flight.SyncWait();
+	EXPECT_TRUE(blocked);
+	EXPECT_TRUE(!rejected && rejected.error().IsShutdown());
+	EXPECT_FALSE(early);
+	EXPECT_TRUE(locked);
+	EXPECT_TRUE(value && *value == "value");
+	if (!early)
+		EXPECT_TRUE(closing.SyncWait().ok());
+	EXPECT_TRUE(Database::Open("test_async_db"));
+}
+
+TEST_F(AsyncDBTest, ResumeOnOverridesCallerPoolAndFollowsTheAwaitSite)
+{
+	NoViewEnv env(Env::Default());
+	CpuThreadPool cpu(2), client(2);
+	AsyncRuntime runtime(cpu);
+	auto run = [&](Options options) -> Task<Status> {
+		auto opened = co_await AsyncDB::OpenAsync(runtime, options, "test_async_db");
+		if (!opened)
+			co_return opened.error();
+		EXPECT_EQ(CpuThreadPool::Current(), &cpu);
+		auto& db = *opened;
+		auto pending = db.PutAsync({ }, "key", "new");
+		EXPECT_TRUE((co_await db.PutAsync({ }, "key", "old").ResumeOn(client)).ok());
+		EXPECT_EQ(CpuThreadPool::Current(), &client);
+
+		// The write was created on cpu. It inherits client when awaited.
+		EXPECT_TRUE((co_await std::move(pending)).ok());
+		EXPECT_EQ(CpuThreadPool::Current(), &client);
+		auto hot = co_await db.GetAsync({ }, "key").ResumeOn(cpu);
+		EXPECT_TRUE(hot && *hot == "new");
+		EXPECT_EQ(CpuThreadPool::Current(), &cpu);
+		EXPECT_TRUE((co_await db.CloseAsync().ResumeOn(client)).ok());
+		EXPECT_EQ(CpuThreadPool::Current(), &client);
+
+		EXPECT_TRUE((co_await db.CloseAsync().ResumeOn(cpu)).ok());
+		EXPECT_EQ(CpuThreadPool::Current(), &cpu);
+		EXPECT_TRUE((co_await db.DeleteAsync({ }, "key").ResumeOn(client)).IsShutdown());
+		EXPECT_EQ(CpuThreadPool::Current(), &client);
+		auto reopened = co_await AsyncDB::OpenAsync(runtime, options, "test_async_db").ResumeOn(cpu);
+		if (!reopened)
+			co_return reopened.error();
+		EXPECT_EQ(CpuThreadPool::Current(), &cpu);
+		// A second reopen discards the table cache warmed by WAL recovery.
+		EXPECT_TRUE((co_await reopened->CloseAsync()).ok());
+		reopened = co_await AsyncDB::OpenAsync(runtime, options, "test_async_db");
+		if (!reopened)
+			co_return reopened.error();
+		auto cold = co_await reopened->GetAsync({ }, "key").ResumeOn(client);
+		EXPECT_TRUE(cold && *cold == "new");
+		EXPECT_EQ(CpuThreadPool::Current(), &client);
+		auto closed = co_await reopened->CloseAsync();
+		EXPECT_EQ(CpuThreadPool::Current(), &client);
+		co_return closed;
+	};
+	Options options;
+	options.create_if_missing = true;
+	options.env = &env;
+	auto result = run(options).SyncWait();
+	EXPECT_TRUE(result.ok()) << result.ToString();
+}
+
+TEST_F(AsyncDBTest, HotReadBudgetYieldsToQueuedWork)
+{
+	CpuThreadPool cpu(2);
+	AsyncRuntime runtime(cpu);
+	Options options;
+	options.create_if_missing = true;
+	auto open = [&]() -> Task<Result<AsyncDB>> { co_return co_await AsyncDB::OpenAsync(runtime, options, "test_async_db"); };
+	auto db = open().SyncWait();
+	ASSERT_TRUE(db);
+	ASSERT_TRUE(CompactionStateAccess::GetDatabase(*db).Put("key", "value").ok());
+
+	// Leave exactly one worker free. A queued marker can only run when the
+	// hot loop yields. Start a fresh marker after each yield to test reset.
+	std::binary_semaphore parked(0), release(0), unparked(0), launched(0), drained(0);
+	cpu.Submit([&] {
+		parked.release();
+		release.acquire();
+		unparked.release();
+	});
+	parked.acquire();
+	constexpr auto budget = CpuThreadPool::kInlineBudget;
+	std::size_t completed = 0;
+	std::vector<std::size_t> observed;
+	auto marker = [&] { observed.push_back(completed); };
+	auto scan = [&]() -> Task<std::size_t> {
+		// The scan starts with seven markers waiting. Its fifth read must
+		// yield behind all seven, then resume with an empty queue.
+		for (int i = 0; i < 5; ++i)
+		{
+			auto value = co_await db->GetAsync({ }, "key");
+			if (value && *value == "value")
+				++completed;
+		}
+		for (int round = 0; round < 2; ++round)
+		{
+			cpu.Submit(marker);
+			for (std::size_t i = 0; i <= budget; ++i)
+			{
+				auto value = co_await db->GetAsync({ }, "key");
+				if (value && *value == "value")
+					++completed;
+			}
+		}
+		// Drain any remaining markers even if yielding regresses.
+		cpu.Submit([&] { drained.release(); });
+		co_return completed;
+	};
+	std::optional<Task<std::size_t>> scan_task;
+	cpu.Submit([&] {
+		cpu.Submit([&] {
+			scan_task.emplace(scan());
+			launched.release();
+		});
+		for (int i = 0; i < 7; ++i)
+			cpu.Submit(marker);
+	});
+	launched.acquire();
+	EXPECT_EQ(scan_task->SyncWait(), 5 + 2 * (budget + 1));
+	drained.acquire();
+	release.release();
+	unparked.acquire();
+	EXPECT_EQ(observed, (std::vector<std::size_t>{ 4, 4, 4, 4, 4, 4, 4, 5 + budget, 5 + 2 * budget + 1 }));
+}
+
+TEST_F(AsyncDBTest, ParkedGroupKeepsItsPlaceAcrossRepeatedNotifications)
+{
+	CpuThreadPool cpu(2);
+	AsyncRuntime runtime(cpu);
+	Options options;
+	options.create_if_missing = true;
+	options.write_buffer_size = 128;
+	auto open = [&]() -> Task<Result<AsyncDB>> { co_return co_await AsyncDB::OpenAsync(runtime, options, "test_async_db"); };
+	auto db = open().SyncWait();
+	ASSERT_TRUE(db);
+	auto* impl = CompactionStateAccess::GetDBImpl(CompactionStateAccess::GetDatabase(*db));
+	impl->TEST_HoldBackgroundCompaction(true);
+	for (int i = 0; i < 32 && !impl->TEST_HasImmutableMemTable(); ++i)
+		ASSERT_TRUE(impl->Put("seed", std::string(128, 's')).ok());
+	ASSERT_TRUE(impl->TEST_HasImmutableMemTable());
+
+	auto write = [&](std::string value) -> Task<Status> { co_return co_await db->PutAsync({ }, "ordered", std::move(value)); };
+	auto first = write("first");
+	auto barrier = [&] {
+		std::binary_semaphore reached(0);
+		runtime.DbWriteExecutor().Submit([&] { reached.release(); });
+		reached.acquire();
+	};
+	barrier();
+	EXPECT_TRUE(impl->TEST_WriterParked());
+	auto second = write("second");
+	for (int i = 0; i < 3; ++i)
+	{
+		impl->TEST_SignalBackgroundWorkFinished();
+		barrier();
+		EXPECT_TRUE(impl->TEST_WriterParked());
+	}
+	EXPECT_FALSE(impl->Get("ordered").has_value());
+	impl->TEST_HoldBackgroundCompaction(false);
+	EXPECT_TRUE(first.SyncWait().ok());
+	EXPECT_TRUE(second.SyncWait().ok());
+	auto result = impl->Get("ordered");
+	ASSERT_TRUE(result);
+	EXPECT_EQ(*result, "second");
+}
+
+TEST_F(AsyncDBTest, MutableAcceptsWritesUntilNextRotationDuringFlush)
+{
+	CpuThreadPool cpu(2);
+	AsyncRuntime runtime(cpu);
+	Options options;
+	options.create_if_missing = true;
+	options.write_buffer_size = 8192;
+	auto open = [&]() -> Task<Result<AsyncDB>> { co_return co_await AsyncDB::OpenAsync(runtime, options, "test_async_db"); };
+	auto db = open().SyncWait();
+	ASSERT_TRUE(db);
+	auto* impl = CompactionStateAccess::GetDBImpl(CompactionStateAccess::GetDatabase(*db));
+	impl->TEST_HoldBackgroundCompaction(true);
+	const std::string large(16384, 'x');
+	ASSERT_TRUE(impl->Put("key", "old").ok());
+	ASSERT_TRUE(impl->Put("first", large).ok());
+	ReadOptions snapshot;
+	snapshot.snapshot_handle = impl->CaptureSnapshot();
+	ASSERT_TRUE(impl->Put("rotate", "small").ok());
+	ASSERT_TRUE(impl->TEST_HasImmutableMemTable());
+
+	auto write = [&](std::string key, std::string value) -> Task<Status> {
+		co_return co_await db->PutAsync({ }, std::move(key), std::move(value));
+	};
+	// Neither the overwrite nor the group that crosses the threshold needs
+	// a second immutable slot. Release the flush on timeout before joining.
+	auto write_during_flush = [&](std::string key, std::string value) {
+		auto task = write(std::move(key), std::move(value));
+		auto status = task.SyncWaitFor(std::chrono::seconds(2));
+		if (!status)
+		{
+			impl->TEST_HoldBackgroundCompaction(false);
+			task.SyncWait();
+			return false;
+		}
+		return status->ok();
+	};
+	ASSERT_TRUE(write_during_flush("key", "new"));
+	ASSERT_TRUE(write_during_flush("second", large));
+	EXPECT_EQ(impl->Get("key").value_or(""), "new");
+	EXPECT_EQ(impl->Get(snapshot, "key").value_or(""), "old");
+
+	auto pending = write("third", "after flush");
+	std::binary_semaphore reached(0);
+	runtime.DbWriteExecutor().Submit([&] { reached.release(); });
+	reached.acquire();
+	EXPECT_TRUE(impl->TEST_HasImmutableMemTable());
+	EXPECT_TRUE(impl->TEST_WriterParked());
+	EXPECT_FALSE(impl->Get("third"));
+	impl->TEST_HoldBackgroundCompaction(false);
+	ASSERT_TRUE(pending.SyncWait().ok());
+	EXPECT_EQ(impl->Get(snapshot, "key").value_or(""), "old");
+	EXPECT_EQ(impl->Get("key").value_or(""), "new");
+	EXPECT_EQ(impl->Get("third").value_or(""), "after flush");
+}
+
+TEST_F(AsyncDBTest, ParkedGroupBoundsQueueByCountAndEncodedBytes)
+{
+	CpuThreadPool cpu(2);
+	AsyncRuntime runtime(cpu);
+	Options options;
+	options.create_if_missing = true;
+	options.write_buffer_size = 128;
+	options.max_queued_writes = 2;
+	options.max_queued_write_bytes = 256;
+	auto open = [&]() -> Task<Result<AsyncDB>> { co_return co_await AsyncDB::OpenAsync(runtime, options, "test_async_db"); };
+	auto db = open().SyncWait();
+	ASSERT_TRUE(db);
+	auto* impl = CompactionStateAccess::GetDBImpl(CompactionStateAccess::GetDatabase(*db));
+	impl->TEST_HoldBackgroundCompaction(true);
+	// One indivisible write can exceed the queue budget on an idle DB.
+	ASSERT_TRUE(impl->Put("seed", std::string(512, 's')).ok());
+	if (!impl->TEST_HasImmutableMemTable())
+		ASSERT_TRUE(impl->Put("rotate", "small").ok());
+	ASSERT_TRUE(impl->TEST_HasImmutableMemTable());
+	auto write = [&](std::string key, std::string value) -> Task<Status> {
+		co_return co_await db->PutAsync({ }, std::move(key), std::move(value));
+	};
+	auto first = write("ordered", "first");
+	std::binary_semaphore reached(0);
+	runtime.DbWriteExecutor().Submit([&] { reached.release(); });
+	reached.acquire();
+	EXPECT_TRUE(impl->TEST_WriterParked());
+
+	auto second = write("ordered", std::string(128, 's'));
+	auto over_bytes = write("bytes", std::string(128, 'b'));
+	auto third = write("ordered", "third");
+	auto over_count = write("count", "c");
+	auto sync = std::async(std::launch::async, [&] { return impl->Put("sync", "s"); });
+	auto bytes = over_bytes.SyncWaitFor(std::chrono::seconds(2));
+	auto count = over_count.SyncWaitFor(std::chrono::seconds(2));
+	EXPECT_EQ(sync.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+	EXPECT_FALSE(impl->Get("ordered"));
+	impl->TEST_HoldBackgroundCompaction(false);
+
+	EXPECT_TRUE(first.SyncWait().ok());
+	EXPECT_TRUE(second.SyncWait().ok());
+	EXPECT_TRUE(third.SyncWait().ok());
+	EXPECT_TRUE(bytes && bytes->IsBusy());
+	EXPECT_TRUE(count && count->IsBusy());
+	if (!bytes)
+		over_bytes.SyncWait();
+	if (!count)
+		over_count.SyncWait();
+	EXPECT_TRUE(sync.get().IsBusy());
+	EXPECT_EQ(impl->Get("ordered").value_or(""), "third");
+	EXPECT_FALSE(impl->Get("count"));
+	EXPECT_FALSE(impl->Get("sync"));
+	EXPECT_FALSE(impl->Get("bytes"));
+	EXPECT_TRUE(write("bytes", std::string(128, 'b')).SyncWait().ok());
 }

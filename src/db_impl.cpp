@@ -33,6 +33,7 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <semaphore>
 #include <utility>
 
 namespace prism
@@ -139,28 +140,25 @@ namespace prism
 			if (s.ok())
 			{
 				*file_size = builder.FileSize();
+#ifdef PRISM_RUNTIME_METRICS
+				const auto sync_start = std::chrono::steady_clock::now();
+#endif
 				s = file->Sync();
+#ifdef PRISM_RUNTIME_METRICS
+				RuntimeMetrics::Instance().flush_sst_sync_total_us.fetch_add(ElapsedUs(sync_start), std::memory_order_relaxed);
+#endif
 			}
 
+			auto closed = file->Close();
 			if (s.ok())
-			{
-				s = file->Close();
-			}
+				s = std::move(closed);
 
 			if (!s.ok())
-			{
-				env->RemoveFile(fname);
 				return s;
-			}
 
 			std::unique_ptr<Iterator> check_iter(table_cache->NewIterator(ReadOptions(), file_number, *file_size));
 			check_iter->SeekToFirst();
-			s = check_iter->status();
-			if (!s.ok())
-			{
-				env->RemoveFile(fname);
-			}
-			return s;
+			return check_iter->status();
 		}
 
 		// L0 files may overlap. Each higher level has at most one candidate.
@@ -239,23 +237,12 @@ namespace prism
 			}
 		}
 
-		struct CompactionOutputMeta
-		{
-			uint64_t number = 0;
-			uint64_t file_size = 0;
-			InternalKey smallest;
-			InternalKey largest;
-		};
-
 		struct CompactionOutput
 		{
-			uint64_t number = 0;
-			std::string filename;
 			std::unique_ptr<WritableFile> file;
 			std::unique_ptr<TableBuilder> builder;
-			CompactionOutputMeta meta;
 
-			bool IsOpen() const { return builder != nullptr && file != nullptr; }
+			bool IsOpen() const { return builder != nullptr; }
 		};
 
 		struct FileIteratorState
@@ -671,8 +658,6 @@ namespace prism
 		SequenceNumber sequence_;
 	};
 
-	// TODO(wal-rotation): LogFileGuard will gain a WalState enum (active / retired-but-recovery-live / obsolete)
-	//   and a file_number() accessor so the retired-WAL lifecycle can track state outside the main mutex.
 	class DBImpl::LogFileGuard
 	{
 	public:
@@ -690,10 +675,6 @@ namespace prism
 		log::Writer* writer() const { return writer_.get(); }
 		WritableFile* file() const { return file_.get(); }
 
-		// TODO(wal-rotation): Close() will be moved off the main mutex in MakeRoomForWrite.
-		//   The retired LogFileGuard will be handed to a background close path so new-epoch
-		//   writers are not blocked. Failure will be reported via sticky bg_error_ with the
-		//   retired WAL file number for observability.
 		Status Close()
 		{
 			writer_.reset();
@@ -723,6 +704,8 @@ namespace prism
 
 	Database::~Database() = default;
 
+	Status Database::Close() { return impl_->Close(); }
+
 	Result<Database> Database::Open(const Options& options, const std::string& dbname)
 	{
 		auto result = DBImpl::OpenInternal(options, dbname);
@@ -748,9 +731,97 @@ namespace prism
 
 	Status Database::Write(const WriteOptions& options, WriteBatch batch) { return impl_->Write(options, std::move(batch)); }
 
-	std::unique_ptr<Iterator> Database::NewIterator(const ReadOptions& options) { return impl_->NewIterator(options); }
+	std::unique_ptr<Iterator> Database::NewIterator(const ReadOptions& options)
+	{
+		auto iterator = impl_->NewIterator(options);
+		// The iterator can outlive the public handle. Release its engine pin
+		// after the children and the SuperVersion cleanup have run.
+		auto pin = std::make_unique<std::shared_ptr<DBImpl>>(impl_);
+		iterator->RegisterCleanup([](void* arg, void*) { delete static_cast<std::shared_ptr<DBImpl>*>(arg); }, pin.get(), nullptr);
+		void(pin.release());
+		return iterator;
+	}
 
 	Snapshot Database::CaptureSnapshot() { return impl_->CaptureSnapshot(); }
+
+	// Owned by one DB slot (or by recovery). Reserve and destroy under mutex_.
+	// During construction only the builder touches files, while cleanup reads
+	// the DB's pending set. A completed shard stays protected like an open one.
+	struct DBImpl::TableJob
+	{
+		explicit TableJob(DBImpl& owner)
+		    : db(owner)
+		{
+		}
+		TableJob(const TableJob&) = delete;
+		TableJob& operator=(const TableJob&) = delete;
+
+		FileMetaData& Reserve()
+		{
+			auto& file = files.emplace_back();
+			file.number = db.versions_->NewFileNumber();
+			db.pending_outputs_.insert(file.number);
+			return file;
+		}
+
+		~TableJob() { assert(files.empty()); }
+
+		void DeferLocked(Operations::Guard& guard)
+		{
+			assert(ready && db.installing_version_ && !deferred_guard);
+			deferred_guard = std::move(guard);
+#ifdef PRISM_RUNTIME_METRICS
+			ready_at = std::chrono::steady_clock::now();
+#endif
+		}
+
+		void ReleaseLocked()
+		{
+			for (const auto& file : files)
+				db.pending_outputs_.erase(file.number);
+			files.clear();
+		}
+
+		std::vector<FileMetaData> RetireLocked()
+		{
+			for (const auto& file : files)
+			{
+				auto node = db.pending_outputs_.extract(file.number);
+				assert(!node.empty());
+				db.retained_outputs_.insert(std::move(node));
+			}
+			return std::exchange(files, { });
+		}
+
+		void DiscardLocked()
+		{
+			if (files.empty())
+				return;
+			// Retire the entire batch before dropping mutex_. An overlapping
+			// directory scan must not race our eviction and unlink.
+			auto retired = RetireLocked();
+			db.mutex_.unlock();
+			for (const auto& file : retired)
+			{
+				db.table_cache_->Evict(file.number);
+				db.env_->RemoveFile(TableFileName(db.dbname_, file.number));
+			}
+			db.mutex_.lock();
+			for (const auto& file : retired)
+				db.retained_outputs_.erase(file.number);
+		}
+
+		DBImpl& db;
+		std::vector<FileMetaData> files;
+		std::unique_ptr<Compaction> merge;
+		bool trivial = false;
+		bool ready = false;
+		// Only set when the builder returns before another worker installs this job.
+		Operations::Guard deferred_guard;
+#ifdef PRISM_RUNTIME_METRICS
+		std::chrono::steady_clock::time_point ready_at;
+#endif
+	};
 
 	Result<std::unique_ptr<DBImpl>> DBImpl::OpenInternal(const Options& options, const std::string& dbname)
 	{
@@ -806,7 +877,7 @@ namespace prism
 		table_cache_ = new TableCache(dbname_, options_, TableCacheEntries(options_));
 		versions_ = std::make_unique<VersionSet>(dbname_, &options_, table_cache_, &internal_comparator_);
 		async_wal_writer_ = std::make_unique<AsyncWalWriter>(*runtime_);
-		compaction_controller_ = std::make_unique<CompactionController>(runtime_->CompactionExecutor(), *this);
+		compaction_controller_ = std::make_unique<CompactionController>(*this);
 		write_coordinator_ = std::make_unique<WriteCoordinator>(*this, runtime_->DbWriteExecutor());
 
 		mem_ = new MemTable(internal_comparator_);
@@ -815,62 +886,146 @@ namespace prism
 
 	DBImpl::~DBImpl()
 	{
-		if (compaction_controller_ != nullptr)
+		// Public iterators pin their Database. Direct DBImpl users must also
+		// destroy iterators before destroying the engine.
+		assert(active_iterators_ == 0);
+		Close();
+	}
+
+	Status DBImpl::Close()
+	{
+		if (auto result = StartClose({ }))
+			return std::move(*result);
+		std::unique_lock lock(close_mutex_);
+		closed_cv_.wait(lock, [this] { return close_result_.has_value(); });
+		return *close_result_;
+	}
+
+	// Exactly one caller closes admission. Already closed and Busy complete
+	// inline. Other callers join the same drain without keeping a worker busy.
+	std::optional<Status> DBImpl::StartClose(CloseCallback callback)
+	{
+		const bool async = static_cast<bool>(callback);
 		{
-			compaction_controller_->RequestStop();
+			std::lock_guard lock(close_mutex_);
+			if (close_result_)
+				return close_result_;
+			if (active_iterators_ != 0)
+				return Status::Busy("active iterators");
+			if (async)
+				close_waiters_.push_back(std::move(callback));
+			if (shutting_down_.exchange(true, std::memory_order_acq_rel))
+				return std::nullopt;
 		}
-		{
-			std::unique_lock<std::shared_mutex> lock(mutex_);
-			shutting_down_.store(true, std::memory_order_release);
-			background_work_finished_signal_.notify_all();
-			while (compaction_controller_ != nullptr && compaction_controller_->HasInFlightWork())
-			{
+
 #ifdef PRISM_RUNTIME_METRICS
-				auto wait_start = std::chrono::steady_clock::now();
+		if (!operations_.Idle(kBackgroundSlot))
+			shutdown_wait_start_ = std::chrono::steady_clock::now();
 #endif
-				background_work_finished_signal_.wait(lock);
+		compaction_controller_->RequestStop();
+		// A pending WAL may occupy the only blocking I/O worker. Reject
+		// queued writes now, leaving their callbacks on the write executor.
+		write_coordinator_->StopAdmission();
+		if (async)
+		{
+			// The DB mutex may still be busy during a MANIFEST update.
+			runtime_->BlockingIoExecutor().Submit([this] {
+				WakeBackgroundWaiters();
+				operations_.CloseAdmission([this] { runtime_->BlockingIoExecutor().Submit([this] { FinishClose(); }); });
+			});
+			return std::nullopt;
+		}
+
+		std::binary_semaphore drained(0);
+		WakeBackgroundWaiters();
+		operations_.CloseAdmission([&drained] { drained.release(); });
+		drained.acquire();
+		FinishClose();
+		return std::nullopt;
+	}
+
+	void DBImpl::WakeBackgroundWaiters()
+	{
+		// Synchronize with the predicate checks in MakeRoomForWrite and
+		// the compaction worker so neither can miss the shutdown wakeup.
+		std::unique_lock lock(mutex_);
+		NotifyBackgroundProgressLocked();
+	}
+
+	void DBImpl::NotifyBackgroundProgressLocked()
+	{
+		background_work_finished_signal_.notify_all();
+		// Consume before posting. Multiple notifications cannot resume a group twice.
+		if (writer_retry_)
+		{
 #ifdef PRISM_RUNTIME_METRICS
-				auto waited_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - wait_start);
-				RuntimeMetrics::Instance().shutdown_wait_count.fetch_add(1, std::memory_order_relaxed);
-				RuntimeMetrics::Instance().shutdown_wait_duration_us.fetch_add(
-				    static_cast<uint64_t>(waited_us.count()), std::memory_order_relaxed);
+			// There is only one in-flight write group. It cannot park again
+			// until the serial executor consumes this timestamp.
+			writer_retry_posted_at_ = std::chrono::steady_clock::now();
 #endif
-			}
-			// Teardown rule: once shutdown begins, no new SuperVersion acquisitions are allowed.
-			// Existing holders complete normally through the refcount, and two-generation retirement
-			// keeps swapped-out read views alive until at least one more publication cycle passes.
-			SuperVersion* sv = super_version_.exchange(nullptr, std::memory_order_acq_rel);
-			if (sv != nullptr)
+			runtime_->DbWriteExecutor().Submit(std::move(writer_retry_));
+		}
+	}
+
+	void DBImpl::FinishClose()
+	{
+#ifdef PRISM_RUNTIME_METRICS
+		if (shutdown_wait_start_)
+		{
+			RuntimeMetrics::Instance().shutdown_wait_count.fetch_add(1, std::memory_order_relaxed);
+			RuntimeMetrics::Instance().shutdown_wait_duration_us.fetch_add(ElapsedUs(*shutdown_wait_start_), std::memory_order_relaxed);
+		}
+#endif
+		// No guard can be acquired from this point on. Keep the stopped
+		// coordinator alive for lazy WriteOps that have not been awaited yet.
+		{
+			std::unique_lock lock(mutex_);
+			assert(!compaction_controller_->HasInFlightWork());
+			assert(!installing_version_ && !flush_job_ && !merge_job_ && !cleanup_running_);
+			if (auto* view = super_version_.exchange(nullptr, std::memory_order_acq_rel))
+				view->Unref();
+			for (auto& retired : retired_super_versions_)
 			{
-				sv->Unref();
+				for (auto* view : retired)
+					view->Unref();
+				retired.clear();
 			}
-			for (int i = 0; i < 2; ++i)
-			{
-				for (SuperVersion* retired : retired_super_versions_[i])
-				{
-					retired->Unref();
-				}
-				retired_super_versions_[i].clear();
-			}
-			background_work_finished_signal_.notify_all();
+			if (imm_)
+				std::exchange(imm_, nullptr)->Unref();
+			if (mem_)
+				std::exchange(mem_, nullptr)->Unref();
 		}
-		compaction_controller_.reset();
-		if (write_coordinator_ != nullptr)
+
+		async_wal_writer_.reset();
+		Status status = CloseLogFile();
+		// The background guard covers creation through publication. Only an
+		// unused, empty spare can remain here. Never unlink an adopted log.
+		if (spare_log_)
 		{
-			write_coordinator_->Shutdown();
-			write_coordinator_.reset();
+			auto closed = spare_log_->Close();
+			spare_log_.reset();
+			if (status.ok())
+				status = std::move(closed);
+			env_->RemoveFile(LogFileName(dbname_, spare_log_number_));
 		}
-		if (imm_)
-		{
-			imm_->Unref();
-		}
-		if (mem_)
-		{
-			mem_->Unref();
-		}
-		CloseLogFile();
+		Status manifest = versions_->CloseManifest();
+		if (status.ok())
+			status = std::move(manifest);
+		versions_.reset();
+		delete std::exchange(table_cache_, nullptr);
+		owned_block_cache_.reset();
 		db_lock_.reset();
-		delete table_cache_;
+
+		std::vector<CloseCallback> waiters;
+		{
+			std::lock_guard lock(close_mutex_);
+			close_result_ = status;
+			waiters.swap(close_waiters_);
+			closed_cv_.notify_all();
+		}
+		// Resuming a waiter can destroy the last handle. Only use locals.
+		for (auto& waiter : waiters)
+			waiter(status);
 	}
 
 	DBImpl::WritePlan::~WritePlan() { Reset(); }
@@ -926,46 +1081,6 @@ namespace prism
 		visible_sequence = 0;
 	}
 
-	DBImpl::PointReadGuard::PointReadGuard(DBImpl* db_arg, SuperVersion* view_arg, std::size_t epoch_arg, std::size_t shard_arg)
-	    : db(db_arg)
-	    , view(view_arg)
-	    , epoch(epoch_arg)
-	    , shard(shard_arg)
-	{
-	}
-
-	DBImpl::PointReadGuard::~PointReadGuard()
-	{
-		if (db != nullptr)
-		{
-			db->ReleasePointRead(epoch, shard);
-		}
-	}
-
-	DBImpl::PointReadGuard::PointReadGuard(PointReadGuard&& other) noexcept
-	    : db(std::exchange(other.db, nullptr))
-	    , view(std::exchange(other.view, nullptr))
-	    , epoch(other.epoch)
-	    , shard(other.shard)
-	{
-	}
-
-	DBImpl::PointReadGuard& DBImpl::PointReadGuard::operator=(PointReadGuard&& other) noexcept
-	{
-		if (this != &other)
-		{
-			if (db != nullptr)
-			{
-				db->ReleasePointRead(epoch, shard);
-			}
-			db = std::exchange(other.db, nullptr);
-			view = std::exchange(other.view, nullptr);
-			epoch = other.epoch;
-			shard = other.shard;
-		}
-		return *this;
-	}
-
 	DBImpl::PointReadGuard DBImpl::AcquirePointRead()
 	{
 		static std::atomic<std::size_t> next_shard{ 0 };
@@ -974,29 +1089,24 @@ namespace prism
 		while (true)
 		{
 			const std::size_t epoch = point_read_epoch_.load(std::memory_order_acquire);
-			point_read_counters_[epoch][shard].value.fetch_add(1, std::memory_order_acq_rel);
+			auto operation = operations_.TryEnter(epoch * kPointReadShardCount + shard);
+			if (!operation || shutting_down_.load(std::memory_order_acquire))
+				return { };
 			SuperVersion* view = super_version_.load(std::memory_order_acquire);
 			if (epoch != point_read_epoch_.load(std::memory_order_acquire) || (view != nullptr && view->point_read_epoch != epoch))
 			{
-				point_read_counters_[epoch][shard].value.fetch_sub(1, std::memory_order_release);
 				continue;
 			}
 
-			return PointReadGuard(this, view, epoch, shard);
+			return { this, view, std::move(operation) };
 		}
-	}
-
-	void DBImpl::ReleasePointRead(std::size_t epoch, std::size_t shard) noexcept
-	{
-		const uint32_t previous = point_read_counters_[epoch][shard].value.fetch_sub(1, std::memory_order_release);
-		assert(previous > 0);
 	}
 
 	bool DBImpl::PointReadEpochIdle(std::size_t epoch) const noexcept
 	{
-		for (const auto& counter : point_read_counters_[epoch])
+		for (std::size_t shard = 0; shard < kPointReadShardCount; ++shard)
 		{
-			if (counter.value.load(std::memory_order_acquire) != 0)
+			if (!operations_.Idle(epoch * kPointReadShardCount + shard))
 			{
 				return false;
 			}
@@ -1184,7 +1294,7 @@ namespace prism
 			new_db.SetLogNumber(0);
 			new_db.SetPrevLogNumber(0);
 			std::unique_lock<std::shared_mutex> lock(mutex_);
-			s = versions_->LogAndApply(&new_db, &mutex_);
+			s = CommitVersionLocked(new_db);
 			if (!s.ok())
 			{
 				return s;
@@ -1201,8 +1311,6 @@ namespace prism
 		std::vector<uint64_t> logs_to_recover;
 		for (uint64_t number : log_numbers)
 		{
-			// TODO(wal-rotation): Recovery replay boundary must remain [LogNumber(), ∞) ∪ {PrevLogNumber()}.
-			//   Retired-but-recovery-live WALs must be replayable even if their Close() was deferred.
 			if (number >= versions_->LogNumber() || number == versions_->PrevLogNumber())
 			{
 				logs_to_recover.push_back(number);
@@ -1225,13 +1333,31 @@ namespace prism
 				VersionEdit edit;
 				edit.SetLogNumber(logfile_number_);
 				std::unique_lock<std::shared_mutex> lock(mutex_);
-				s = versions_->LogAndApply(&edit, &mutex_);
+				s = CommitVersionLocked(edit);
 			}
 		}
 		return s;
 	}
 
 	void DBImpl::RemoveObsoleteFiles()
+	{
+		// A second publication during the unlocked scan or unlink requests
+		// another pass. Never have two workers deleting the same files.
+		if (cleanup_running_)
+		{
+			cleanup_requested_ = true;
+			return;
+		}
+		cleanup_running_ = true;
+		do
+		{
+			cleanup_requested_ = false;
+			CollectObsoleteFilesLocked();
+		} while (cleanup_requested_);
+		cleanup_running_ = false;
+	}
+
+	void DBImpl::CollectObsoleteFilesLocked()
 	{
 		// Callers hold mutex_ exclusively. Directory enumeration and unlink can be
 		// comparatively expensive on large SST sets, but neither needs to serialize
@@ -1247,6 +1373,7 @@ namespace prism
 
 		std::set<uint64_t> live;
 		versions_->AddLiveFiles(&live);
+		live.insert(retained_outputs_.begin(), retained_outputs_.end());
 		for (uint64_t number : pending_outputs_)
 		{
 			live.insert(number);
@@ -1265,11 +1392,10 @@ namespace prism
 			bool keep = true;
 			switch (type)
 			{
-			// TODO(wal-rotation): kLogFile keep logic must account for retired-but-recovery-live
-			//   WALs. A closed WAL is NOT obsolete until its memtable flush is installed and
-			//   VersionSet::LogNumber() advances past it.
 			case FileType::kLogFile:
-				keep = (number >= versions_->LogNumber());
+				// Match recovery. Rotation does not advance the manifest log floor.
+				// Both generations stay live until the immutable flush is installed.
+				keep = number >= versions_->LogNumber() || number == versions_->PrevLogNumber();
 				break;
 			case FileType::kDescriptorFile:
 				keep = (number >= versions_->ManifestFileNumber());
@@ -1305,27 +1431,16 @@ namespace prism
 		mutex_.lock();
 	}
 
-	Status DBImpl::WriteLevel0Table(MemTable* mem, VersionEdit* edit, Version*)
+	Status DBImpl::BuildMemTableLocked(MemTable* mem, TableJob& job)
 	{
-		assert(mem != nullptr);
-		assert(edit != nullptr);
-
-		const uint64_t table_number = versions_->NewFileNumber();
-		pending_outputs_.insert(table_number);
+		auto& file = job.Reserve();
 		std::unique_ptr<Iterator> iter(mem->NewIterator());
-
-		uint64_t file_size = 0;
-		InternalKey smallest;
-		InternalKey largest;
 		mutex_.unlock();
-		Status s = BuildTable(dbname_, env_, options_, table_cache_, table_number, iter.get(), &file_size, &smallest, &largest);
+		Status s
+		    = BuildTable(dbname_, env_, options_, table_cache_, file.number, iter.get(), &file.file_size, &file.smallest, &file.largest);
 		mutex_.lock();
-
-		pending_outputs_.erase(table_number);
-		if (s.ok() && file_size > 0)
-		{
-			edit->AddFile(0, table_number, file_size, smallest, largest);
-		}
+		if (s.ok() && file.file_size == 0)
+			job.ReleaseLocked();
 		return s;
 	}
 
@@ -1381,14 +1496,9 @@ namespace prism
 		return merged;
 	}
 
-	Status DBImpl::DoCompactionWork(Compaction* compaction, StopToken stop_token, CompactionWorkResult* result)
+	Status DBImpl::DoCompactionWork(TableJob& job, StopToken stop_token)
 	{
-		assert(compaction != nullptr);
-		assert(result != nullptr);
-		result->outputs.clear();
-		result->total_bytes = 0;
-		result->completed = false;
-
+		Compaction* compaction = job.merge.get();
 		std::unique_ptr<Iterator> input(MakeInputIterator(compaction));
 		Status status = input->status();
 		if (!status.ok())
@@ -1401,143 +1511,45 @@ namespace prism
 		mutex_.unlock();
 
 		CompactionOutput output;
-		std::vector<FileMetaData>& outputs = result->outputs;
-		uint64_t& total_output_bytes = result->total_bytes;
-		bool stopped = false;
-
-		auto cleanup_failed_output = [&](CompactionOutput* state) {
-			if (state->builder != nullptr)
-			{
-				state->builder->Abandon();
-				state->builder.reset();
-			}
-			if (state->file != nullptr)
-			{
-				state->file->Close();
-				state->file.reset();
-			}
-			if (!state->filename.empty())
-			{
-				env_->RemoveFile(state->filename);
-			}
-			if (state->number != 0)
-			{
-				std::lock_guard<std::shared_mutex> lock(mutex_);
-				pending_outputs_.erase(state->number);
-			}
-			state->number = 0;
-			state->filename.clear();
-		};
-
 		auto open_output = [&]() -> Status {
 			assert(!output.IsOpen());
-
-			uint64_t file_number = 0;
-			{
-				std::lock_guard<std::shared_mutex> lock(mutex_);
-				file_number = versions_->NewFileNumber();
-				pending_outputs_.insert(file_number);
-			}
-
-			output.number = file_number;
-			output.filename = TableFileName(dbname_, file_number);
-			auto file_result = env_->NewWritableFile(output.filename);
-			if (!file_result.has_value())
-			{
-				std::lock_guard<std::shared_mutex> lock(mutex_);
-				pending_outputs_.erase(file_number);
-				output.number = 0;
-				output.filename.clear();
-				return file_result.error();
-			}
-
-			output.file = std::move(file_result.value());
+			mutex_.lock();
+			const auto number = job.Reserve().number;
+			mutex_.unlock();
+			auto file = env_->NewWritableFile(TableFileName(dbname_, number));
+			if (!file)
+				return file.error();
+			output.file = std::move(*file);
 			output.builder = std::make_unique<TableBuilder>(options_, output.file.get());
-			output.meta = CompactionOutputMeta{ };
-			output.meta.number = file_number;
 			return Status::OK();
 		};
 
 		auto finish_output = [&]() -> Status {
 			assert(output.IsOpen());
+			auto& meta = job.files.back();
 			Status s = input->status();
 			if (s.ok())
-			{
 				s = output.builder->Finish();
-			}
 			else
-			{
-				// just use Abandon, and skip later sync/close
 				output.builder->Abandon();
-			}
-
-			const uint64_t entries = output.builder->NumEntries();
-			output.meta.file_size = output.builder->FileSize();
+			meta.file_size = output.builder->FileSize();
 			output.builder.reset();
-
 			if (s.ok())
-			{
 				s = output.file->Sync();
-			}
-			if (s.ok())
-			{
-				s = output.file->Close();
-			}
+			auto closed = output.file->Close();
 			output.file.reset();
-
 			if (!s.ok())
-			{
-				cleanup_failed_output(&output);
 				return s;
-			}
+			if (!closed.ok())
+				return closed;
 
-			if (entries > 0)
-			{
-				std::unique_ptr<Iterator> check(table_cache_->NewIterator(ReadOptions(), output.meta.number, output.meta.file_size));
-				check->SeekToFirst();
-				s = check->status();
-				if (!s.ok())
-				{
-					cleanup_failed_output(&output);
-					return s;
-				}
-
-				FileMetaData file_meta;
-				file_meta.number = output.meta.number;
-				file_meta.file_size = output.meta.file_size;
-				file_meta.smallest = output.meta.smallest;
-				file_meta.largest = output.meta.largest;
-				total_output_bytes += file_meta.file_size;
-				outputs.push_back(std::move(file_meta));
-			}
-
-			{
-				std::lock_guard<std::shared_mutex> lock(mutex_);
-				pending_outputs_.erase(output.number);
-			}
-			output.number = 0;
-			output.filename.clear();
-			return Status::OK();
+			std::unique_ptr<Iterator> check(table_cache_->NewIterator(ReadOptions(), meta.number, meta.file_size));
+			check->SeekToFirst();
+			return check->status();
 		};
 
-		auto cancel_outputs = [&]() {
-			if (output.number != 0)
-			{
-				cleanup_failed_output(&output);
-			}
-			for (const FileMetaData& out : outputs)
-			{
-				env_->RemoveFile(TableFileName(dbname_, out.number));
-			}
-			outputs.clear();
-			total_output_bytes = 0;
-		};
-
-		// The compaction executor is deliberately single-lane so MANIFEST edits
-		// remain serialized. A level compaction can nevertheless yield at a key
-		// boundary and flush imm_ on the same lane, keeping writers from waiting
-		// for the entire level job. Obsolete-file removal is deferred because
-		// completed outputs in |outputs| are not installed in a Version yet.
+		// Only a shared worker services a flush at a key boundary.
+		const bool shared_worker = !runtime_->FlushExecutor();
 		auto flush_immutable_if_requested = [&]() -> Status {
 			if (!immutable_flush_requested_.load(std::memory_order_acquire))
 			{
@@ -1555,12 +1567,12 @@ namespace prism
 			{
 				flush_status = bg_error_;
 			}
-			else if (!shutting_down_.load(std::memory_order_acquire) && !stop_token.StopRequested())
+			else if (!flush_job_ && !shutting_down_.load(std::memory_order_acquire) && !stop_token.StopRequested())
 			{
 #ifdef PRISM_RUNTIME_METRICS
 				const auto flush_start = std::chrono::steady_clock::now();
 #endif
-				CompactMemTable(false);
+				CompactMemTable();
 				flush_status = bg_error_;
 #ifdef PRISM_RUNTIME_METRICS
 				const uint64_t flush_us = ElapsedUs(flush_start);
@@ -1585,28 +1597,18 @@ namespace prism
 		while (input->Valid() && !shutting_down_.load(std::memory_order_acquire))
 		{
 			if (stop_token.CheckStop())
-			{
-				stopped = true;
 				break;
-			}
-
-			status = flush_immutable_if_requested();
-			if (!status.ok())
+			if (shared_worker)
 			{
-				cancel_outputs();
-				mutex_.lock();
-				return status;
+				status = flush_immutable_if_requested();
+				if (!status.ok())
+					break;
 			}
 
 			if (compaction->ShouldStopBefore(input->key()) && output.IsOpen())
 			{
 				if (stop_token.CheckStop())
-				{
-					stopped = true;
-					cancel_outputs();
-					mutex_.lock();
-					return Status::OK();
-				}
+					break;
 				status = finish_output();
 				if (!status.ok())
 				{
@@ -1668,9 +1670,9 @@ namespace prism
 
 				if (output.builder->NumEntries() == 0)
 				{
-					output.meta.smallest.DecodeFrom(input->key());
+					job.files.back().smallest.DecodeFrom(input->key());
 				}
-				output.meta.largest.DecodeFrom(input->key());
+				job.files.back().largest.DecodeFrom(input->key());
 				output.builder->Add(input->key(), input->value());
 
 				if (output.builder->FileSize() >= compaction->max_output_file_size())
@@ -1684,155 +1686,218 @@ namespace prism
 			}
 
 			input->Next();
-			if (stop_token.CheckStop())
-			{
-				stopped = true;
-				break;
-			}
 		}
 
-		if (status.ok() && shutting_down_.load(std::memory_order_acquire))
-		{
-			status = Status::IOError("Deleting DB during compaction");
-		}
-		if (status.ok() && stop_token.CheckStop())
-		{
-			stopped = true;
-			cancel_outputs();
-			mutex_.lock();
-			return Status::OK();
-		}
-		if (status.ok() && output.IsOpen())
-		{
-			status = finish_output();
-		}
-		if (status.ok() && stopped)
-		{
-			cancel_outputs();
-			mutex_.lock();
-			return Status::OK();
-		}
 		if (status.ok())
-		{
 			status = input->status();
-		}
-
-		if (!status.ok())
+		if (output.IsOpen())
 		{
-			if (output.number != 0)
+			if (status.ok() && !stop_token.CheckStop() && !shutting_down_.load(std::memory_order_acquire))
+				status = finish_output();
+			else
 			{
-				cleanup_failed_output(&output);
+				output.builder->Abandon();
+				output.builder.reset();
+				output.file->Close();
+				output.file.reset();
 			}
-			for (const FileMetaData& out : outputs)
-			{
-				env_->RemoveFile(TableFileName(dbname_, out.number));
-			}
-			mutex_.lock();
-			return status;
 		}
-
 		mutex_.lock();
-		if (stop_token.CheckStop())
-		{
-			mutex_.unlock();
-			cancel_outputs();
-			mutex_.lock();
-			return Status::OK();
-		}
-		result->completed = true;
 		return status;
 	}
 
-	void DBImpl::CompactMemTable(bool remove_obsolete_files)
+	void DBImpl::CompactMemTable()
 	{
-		assert(imm_ != nullptr);
-		VersionEdit edit;
-		Version* base = versions_->current();
-		base->Ref();
-		Status s = WriteLevel0Table(imm_, &edit, base);
-		base->Unref();
-
-		if (s.ok() && shutting_down_.load(std::memory_order_acquire))
-		{
-			s = Status::IOError("Deleting DB during memtable compaction");
-		}
-
-		if (s.ok())
-		{
-			edit.SetPrevLogNumber(0);
-			edit.SetLogNumber(logfile_number_);
-			versions_->SetLastSequence(sequence_ - 1);
-			s = versions_->LogAndApply(&edit, &mutex_);
-		}
-
-		if (s.ok())
-		{
-			imm_->Unref();
-			imm_ = nullptr;
-			immutable_flush_requested_.store(false, std::memory_order_release);
-			InstallSuperVersion();
-			// Let a blocked writer rotate its full mutable memtable as soon as the
-			// flushed SST is visible. RemoveObsoleteFiles may release mutex_, so the
-			// notification must precede it.
-			background_work_finished_signal_.notify_all();
-			if (remove_obsolete_files)
-			{
-				RemoveObsoleteFiles();
-			}
-		}
-		else
+		assert(imm_ && !flush_job_);
+		flush_job_ = std::make_unique<TableJob>(*this);
+#ifdef PRISM_RUNTIME_METRICS
+		auto& metrics = RuntimeMetrics::Instance();
+		const auto queue_us = ElapsedUs(flush_requested_at_);
+		metrics.flush_queue_total_us.fetch_add(queue_us, std::memory_order_relaxed);
+		RecordMax(metrics.flush_queue_max_us, queue_us);
+		if (merge_job_)
+			metrics.flush_during_merge_count.fetch_add(1, std::memory_order_relaxed);
+		const auto build_start = std::chrono::steady_clock::now();
+#endif
+		Status s = BuildMemTableLocked(imm_, *flush_job_);
+#ifdef PRISM_RUNTIME_METRICS
+		metrics.flush_build_total_us.fetch_add(ElapsedUs(build_start), std::memory_order_relaxed);
+#endif
+		if (!s.ok())
 		{
 			RecordBackgroundError(s);
+			flush_job_->DiscardLocked();
+			flush_job_.reset();
+			return;
 		}
+		flush_job_->ready = true;
+		DrainReadyInstallsLocked();
 	}
 
-	// TODO(wal-rotation): RecordBackgroundError will be extended to record the retired
-	//   WAL file number alongside the sticky error for observability.
 	void DBImpl::RecordBackgroundError(const Status& status)
 	{
 		if (bg_error_.ok())
 		{
 			bg_error_ = status;
-			background_work_finished_signal_.notify_all();
+			NotifyBackgroundProgressLocked();
 		}
 	}
 
-	Status DBImpl::InstallCompactionResults(Compaction* compaction, const std::vector<FileMetaData>& outputs, uint64_t total_bytes)
+	Status DBImpl::CommitVersionLocked(VersionEdit& edit, TableJob* job)
 	{
-		assert(compaction != nullptr);
-		Log(options_.info_log, "Compacted %d@%d + %d@%d files => %lld bytes", compaction->num_input_files(0), compaction->level(),
-		    compaction->num_input_files(1), compaction->level() + 1, static_cast<long long>(total_bytes));
-
-		VersionEdit* edit = compaction->edit();
-		compaction->AddInputDeletions(edit);
-		for (const FileMetaData& output : outputs)
-		{
-			edit->AddFile(compaction->level_out(), output.number, output.file_size, output.smallest, output.largest);
-		}
-		Status s = versions_->LogAndApply(edit, &mutex_);
+		// LogAndApply drops mutex_ for MANIFEST I/O. Keep the DB's single
+		// install slot occupied through publication, including that interval.
+		assert(!installing_version_);
+		installing_version_ = true;
+		Status s = versions_->LogAndApply(&edit, &mutex_);
+		const bool flush = job && job == flush_job_.get();
 		if (s.ok())
 		{
-			InstallSuperVersion();
+			if (flush)
+			{
+				if (options_.enable_write_pacing)
+					flush_pacer_.Finish(FlushPacer::Clock::now());
+				imm_->Unref();
+				imm_ = nullptr;
+				immutable_flush_requested_.store(false, std::memory_order_release);
+			}
+#ifdef PRISM_RUNTIME_METRICS
+			RecordMax(RuntimeMetrics::Instance().peak_l0_files, versions_->current()->files(0).size());
+#endif
+			// OpenInternal publishes the initial read view after recovery.
+			if (super_version_.load(std::memory_order_relaxed))
+				InstallSuperVersion();
+			if (job)
+				job->ReleaseLocked();
+			if (flush)
+				NotifyBackgroundProgressLocked();
 		}
+		else
+		{
+			// A failed append or sync can still leave a readable edit on disk.
+			// Protect these files until recovery decides which version won.
+			if (job)
+				job->RetireLocked();
+			RecordBackgroundError(s);
+		}
+		installing_version_ = false;
 		return s;
 	}
 
-	void DBImpl::BackgroundCompaction(StopToken stop_token)
+	void DBImpl::DrainReadyInstallsLocked()
 	{
-		if (stop_token.StopRequested())
-		{
+		// The current installer will drain both slots. A builder never waits
+		// for another worker while holding the DB mutex or an executor thread.
+		if (installing_version_)
 			return;
-		}
-		if (imm_ != nullptr)
+
+		// At most one other builder can hand off a ready job. Keep its
+		// operation alive through the cleanup shared by both publications.
+		Operations::Guard deferred;
+		bool cleanup = false;
+		bool prefer_merge = false;
+		while ((flush_job_ && flush_job_->ready) || (merge_job_ && merge_job_->ready))
 		{
-			if (stop_token.StopRequested())
+			const bool flush = flush_job_ && flush_job_->ready && !(prefer_merge && merge_job_ && merge_job_->ready);
+			auto& slot = flush ? flush_job_ : merge_job_;
+			auto& job = *slot;
+			job.ready = false;
+			if (job.deferred_guard)
 			{
-				return;
+				deferred = std::move(job.deferred_guard);
+#ifdef PRISM_RUNTIME_METRICS
+				auto& metrics = RuntimeMetrics::Instance();
+				auto& count = flush ? metrics.flush_deferred_count : metrics.merge_deferred_count;
+				auto& wait = flush ? metrics.flush_ready_wait_total_us : metrics.merge_ready_wait_total_us;
+				count.fetch_add(1, std::memory_order_relaxed);
+				wait.fetch_add(ElapsedUs(job.ready_at), std::memory_order_relaxed);
+#endif
 			}
+			if (!bg_error_.ok() || shutting_down_.load(std::memory_order_acquire) || compaction_controller_->StopRequested()
+			    || (job.merge && !job.merge->CanInstall(versions_->current())))
+			{
+				job.DiscardLocked();
+				slot.reset();
+				continue;
+			}
+
+			VersionEdit flush_edit;
+			VersionEdit& edit = flush ? flush_edit : *job.merge->edit();
+			int level = 0;
+			if (flush)
+			{
+				if (!merge_job_ && !job.files.empty())
+				{
+					const auto& file = job.files.front();
+					level = versions_->current()->PickLevelForMemTableOutput(file.smallest.user_key(), file.largest.user_key());
+				}
+				edit.SetPrevLogNumber(0);
+				edit.SetLogNumber(logfile_number_);
+				versions_->SetLastSequence(sequence_ - 1);
+			}
+			else
+			{
+				job.merge->AddInputDeletions(&edit);
+				level = job.merge->level_out();
+				if (job.trivial)
+				{
+					const auto* file = job.merge->input(0, 0);
+					edit.AddFile(level, file->number, file->file_size, file->smallest, file->largest);
+				}
+			}
+			uint64_t bytes = 0;
+			for (const auto& file : job.files)
+			{
+				edit.AddFile(level, file.number, file.file_size, file.smallest, file.largest);
+				bytes += file.file_size;
+			}
+			if (job.merge && !job.trivial)
+				Log(options_.info_log, "Compacted %d@%d + %d@%d files => %lld bytes", job.merge->num_input_files(0), job.merge->level(),
+				    job.merge->num_input_files(1), level, static_cast<long long>(bytes));
+
+			Status s = CommitVersionLocked(edit, &job);
+			// A long-running parallel merge must not pin every retired WAL.
+			if (s.ok() && !job.trivial && (!flush || !merge_job_ || runtime_->FlushExecutor()))
+				cleanup = true;
+			prefer_merge = flush;
+			slot.reset(); // Drop the picked Version before collecting obsolete SSTs.
+		}
+		if (cleanup && bg_error_.ok())
+			RemoveObsoleteFiles();
+	}
+
+	Status DBImpl::RunMergeLocked(std::unique_ptr<Compaction> merge, StopToken stop_token, bool trivial)
+	{
+		assert(!merge_job_);
+		merge_job_ = std::make_unique<TableJob>(*this);
+		merge_job_->merge = std::move(merge);
+		merge_job_->trivial = trivial;
+		Status s = trivial ? Status::OK() : DoCompactionWork(*merge_job_, stop_token);
+		if (!s.ok() || stop_token.StopRequested())
+		{
+			merge_job_->DiscardLocked();
+			merge_job_.reset();
+			return s;
+		}
+		merge_job_->ready = true;
+		DrainReadyInstallsLocked();
+		return bg_error_;
+	}
+
+	void DBImpl::BackgroundCompaction(StopToken stop_token, bool flush, Operations::Guard& guard)
+	{
+		if (stop_token.StopRequested() || shutting_down_.load(std::memory_order_acquire) || !bg_error_.ok())
+			return;
+		if (flush)
+		{
+			if (!imm_ || flush_job_)
+				return;
 #ifdef PRISM_RUNTIME_METRICS
 			const auto flush_start = std::chrono::steady_clock::now();
 #endif
 			CompactMemTable();
+			if (flush_job_ && flush_job_->ready)
+				flush_job_->DeferLocked(guard);
 #ifdef PRISM_RUNTIME_METRICS
 			const uint64_t flush_us = ElapsedUs(flush_start);
 			auto& metrics = RuntimeMetrics::Instance();
@@ -1843,6 +1908,8 @@ namespace prism
 			return;
 		}
 
+		if (merge_job_ || installing_version_)
+			return;
 		std::unique_ptr<Compaction> compaction(versions_->PickCompaction());
 		if (!compaction)
 		{
@@ -1852,58 +1919,14 @@ namespace prism
 #ifdef PRISM_RUNTIME_METRICS
 		const auto level_start = std::chrono::steady_clock::now();
 #endif
-		Status s;
-		if (compaction->IsTrivialMove())
-		{
+		const bool trivial = compaction->IsTrivialMove();
 #ifdef PRISM_RUNTIME_METRICS
+		if (trivial)
 			RuntimeMetrics::Instance().compaction_trivial_move_count.fetch_add(1, std::memory_order_relaxed);
 #endif
-			if (stop_token.StopRequested())
-			{
-				compaction->ReleaseInputs();
-				return;
-			}
-			FileMetaData* file = compaction->input(0, 0);
-			VersionEdit* edit = compaction->edit();
-			edit->RemoveFile(compaction->level(), file->number);
-			edit->AddFile(compaction->level_out(), file->number, file->file_size, file->smallest, file->largest);
-			s = versions_->LogAndApply(edit, &mutex_);
-			if (s.ok())
-			{
-				InstallSuperVersion();
-			}
-		}
-		else
-		{
-			if (stop_token.StopRequested())
-			{
-				compaction->ReleaseInputs();
-				return;
-			}
-
-			CompactionWorkResult result;
-			s = DoCompactionWork(compaction.get(), stop_token, &result);
-			if (s.ok() && result.completed)
-			{
-				s = InstallCompactionResults(compaction.get(), result.outputs, result.total_bytes);
-				if (s.ok())
-				{
-					// The installed edit no longer needs the picked input Version. Drop
-					// that ref before computing live files so obsolete SSTs can be
-					// removed in this compaction cycle.
-					compaction->ReleaseInputs();
-					RemoveObsoleteFiles();
-				}
-				else
-				{
-					for (const FileMetaData& out : result.outputs)
-					{
-						env_->RemoveFile(TableFileName(dbname_, out.number));
-					}
-				}
-			}
-		}
-
+		Status s = RunMergeLocked(std::move(compaction), stop_token, trivial);
+		if (merge_job_ && merge_job_->ready)
+			merge_job_->DeferLocked(guard);
 #ifdef PRISM_RUNTIME_METRICS
 		const uint64_t level_us = ElapsedUs(level_start);
 		auto& metrics = RuntimeMetrics::Instance();
@@ -1911,7 +1934,6 @@ namespace prism
 		metrics.compaction_level_total_us.fetch_add(level_us, std::memory_order_relaxed);
 		RecordMax(metrics.compaction_level_max_us, level_us);
 #endif
-		compaction->ReleaseInputs();
 		if (!s.ok())
 		{
 			RecordBackgroundError(s);
@@ -1920,122 +1942,232 @@ namespace prism
 
 	void DBImpl::MaybeScheduleCompaction() { compaction_controller_->ScheduleIfNeeded(); }
 
-	// Legacy room-making helper used by WriteCoordinator::PlanWriteGroup.
-	// Group selection, WAL append/sync, and memtable commit are split into
-	// coordinator-owned Plan / Execute / Commit phases.
-	Status DBImpl::MakeRoomForWrite(bool force, std::unique_lock<std::shared_mutex>& lock)
+	Result<DBImpl::WriteRoom> DBImpl::MakeRoomForWrite(WriteAttempt attempt)
 	{
-		Status s;
-		bool allow_delay = !force;
-		while (true)
+		if (shutting_down_.load(std::memory_order_acquire))
+			return std::unexpected(Status::Shutdown());
+		if (compaction_controller_ && compaction_controller_->StopRequested())
+			return std::unexpected(
+			    shutting_down_.load(std::memory_order_acquire) ? Status::Shutdown() : Status::IOError("background compaction stopped"));
+		if (!bg_error_.ok())
+			return std::unexpected(bg_error_);
+		if (!log_file_guard_ || !log_file_guard_->writer() || !log_file_guard_->file())
+			return std::unexpected(Status::InvalidArgument("log file not open"));
+
+		const auto l0 = versions_->current()->files(0).size();
+		if (attempt == WriteAttempt::Initial && l0 >= config::kL0_SlowdownWritesTrigger)
+			return WriteRoom::Slowdown;
+		if (l0 >= config::kL0_StopWritesTrigger)
+			return WriteRoom::Level0;
+		// Only a rotation needs the immutable slot. Keep accepting whole
+		// groups into the current WAL and mutable table while the old one flushes.
+		if (mem_->ApproximateMemoryUsage() <= options_.write_buffer_size)
+			return WriteRoom::Ready;
+		if (imm_)
+			return WriteRoom::Immutable;
+		return spare_log_number_ && !spare_log_ ? WriteRoom::PreparingLog : WriteRoom::Rotate;
+	}
+
+	void DBImpl::DeferWriteLocked(
+	    std::vector<WriteRequestState*> group, WriteRoom reason, WriteAttempt attempt, std::chrono::microseconds delay)
+	{
+		// Keep group_in_flight_ and its drain guard across every handoff. Only
+		// rotation may create/close files, so recheck and plan it on blocking I/O.
+		if (reason == WriteRoom::Rotate)
 		{
-			if (compaction_controller_ != nullptr && compaction_controller_->StopRequested())
-			{
-				s = Status::IOError("background compaction stopped");
-				break;
-			}
-			if (!bg_error_.ok())
-			{
-				s = bg_error_;
-				break;
-			}
-			if (log_file_guard_ == nullptr || log_file_guard_->writer() == nullptr || log_file_guard_->file() == nullptr)
-			{
-				s = Status::InvalidArgument("log file not open");
-				break;
-			}
-			if (allow_delay && static_cast<int>(versions_->current()->files(0).size()) >= config::kL0_SlowdownWritesTrigger)
-			{
+			runtime_->BlockingIoExecutor().Submit(
+			    [this, group = std::move(group)]() mutable { write_coordinator_->PlanGroup(std::move(group), WriteAttempt::Rotate); });
+			return;
+		}
+
+		// At most one timer per group. L0 slowdown takes priority over pacing.
+		if (reason == WriteRoom::Slowdown)
+			delay = std::chrono::milliseconds(1);
+		const bool timed = delay.count() > 0;
+		assert(timed == (reason == WriteRoom::Pace || reason == WriteRoom::Slowdown));
+		const auto next = timed || attempt != WriteAttempt::Initial ? WriteAttempt::AfterDelay : WriteAttempt::Initial;
 #ifdef PRISM_RUNTIME_METRICS
-				const auto wait_start = std::chrono::steady_clock::now();
-#endif
-				lock.unlock();
-				env_->SleepForMicroseconds(1000);
-				allow_delay = false;
-				lock.lock();
-#ifdef PRISM_RUNTIME_METRICS
-				RuntimeMetrics::Instance().write_slowdown_total_us.fetch_add(ElapsedUs(wait_start), std::memory_order_relaxed);
-				RuntimeMetrics::Instance().write_slowdown_count.fetch_add(1, std::memory_order_relaxed);
-#endif
-			}
-			else if (imm_ != nullptr)
+		auto record_wait = [this, reason, start = std::chrono::steady_clock::now()] {
+			const auto us = ElapsedUs(start);
+			auto& metrics = RuntimeMetrics::Instance();
+			if (reason != WriteRoom::Pace && reason != WriteRoom::Slowdown)
+				metrics.write_retry_dispatch_total_us.fetch_add(ElapsedUs(writer_retry_posted_at_), std::memory_order_relaxed);
+			if (reason == WriteRoom::Slowdown)
 			{
-#ifdef PRISM_RUNTIME_METRICS
-				const auto wait_start = std::chrono::steady_clock::now();
-#endif
-				background_work_finished_signal_.wait(lock);
-#ifdef PRISM_RUNTIME_METRICS
-				const uint64_t waited_us = ElapsedUs(wait_start);
-				auto& metrics = RuntimeMetrics::Instance();
-				metrics.write_imm_wait_total_us.fetch_add(waited_us, std::memory_order_relaxed);
-				RuntimeMetrics::Instance().write_imm_wait_count.fetch_add(1, std::memory_order_relaxed);
-				RecordMax(metrics.write_imm_wait_max_us, waited_us);
-#endif
+				metrics.write_slowdown_total_us.fetch_add(us, std::memory_order_relaxed);
+				metrics.write_slowdown_count.fetch_add(1, std::memory_order_relaxed);
 			}
-			else if (static_cast<int>(versions_->current()->files(0).size()) >= config::kL0_StopWritesTrigger)
+			else if (reason == WriteRoom::Pace)
 			{
-#ifdef PRISM_RUNTIME_METRICS
-				const auto wait_start = std::chrono::steady_clock::now();
-#endif
-				background_work_finished_signal_.wait(lock);
-#ifdef PRISM_RUNTIME_METRICS
-				RuntimeMetrics::Instance().write_l0_wait_total_us.fetch_add(ElapsedUs(wait_start), std::memory_order_relaxed);
-				RuntimeMetrics::Instance().write_l0_wait_count.fetch_add(1, std::memory_order_relaxed);
-#endif
+				metrics.write_pacing_total_us.fetch_add(us, std::memory_order_relaxed);
+				metrics.write_pacing_count.fetch_add(1, std::memory_order_relaxed);
 			}
-			else if (!force && mem_->ApproximateMemoryUsage() <= options_.write_buffer_size)
+			else if (reason == WriteRoom::Immutable)
 			{
-				break;
+				metrics.write_imm_wait_total_us.fetch_add(us, std::memory_order_relaxed);
+				metrics.write_imm_wait_count.fetch_add(1, std::memory_order_relaxed);
+				RecordMax(metrics.write_imm_wait_max_us, us);
+			}
+			else if (reason == WriteRoom::PreparingLog)
+			{
+				metrics.write_wal_prepare_wait_total_us.fetch_add(us, std::memory_order_relaxed);
+				metrics.write_wal_prepare_wait_count.fetch_add(1, std::memory_order_relaxed);
 			}
 			else
 			{
-#ifdef PRISM_RUNTIME_METRICS
-				const auto rotation_start = std::chrono::steady_clock::now();
-#endif
-				// TODO(wal-rotation): WAL rotation will publish new epoch under mutex, then hand
-				//   old LogFileGuard to a background close path. The invariant is: at most one
-				//   retired recovery-live WAL exists at any time (single-imm model).
-				assert(versions_->PrevLogNumber() == 0);
-				const uint64_t new_log_number = versions_->NewFileNumber();
-				auto new_log_file = env_->NewWritableFile(LogFileName(dbname_, new_log_number));
-				if (!new_log_file.has_value())
-				{
-					versions_->ReuseFileNumber(new_log_number);
-					s = new_log_file.error();
-					break;
-				}
-
-				auto new_log_guard = std::make_unique<LogFileGuard>(std::move(new_log_file.value()));
-				auto old_log_guard = std::move(log_file_guard_);
-				const Status close_status = old_log_guard != nullptr ? old_log_guard->Close() : Status::OK();
-				log_file_guard_ = std::move(new_log_guard);
-				logfile_number_ = new_log_number;
-
-				if (!close_status.ok())
-				{
-					if (bg_error_.ok())
-					{
-						bg_error_ = close_status;
-					}
-					s = close_status;
-					break;
-				}
-
-				imm_ = mem_;
-				immutable_flush_requested_.store(true, std::memory_order_release);
-				mem_ = new MemTable(internal_comparator_);
-				mem_->Ref();
-				InstallSuperVersion();
-				force = false;
-				MaybeScheduleCompaction();
-#ifdef PRISM_RUNTIME_METRICS
-				RuntimeMetrics::Instance().write_memtable_rotation_total_us.fetch_add(ElapsedUs(rotation_start), std::memory_order_relaxed);
-				RuntimeMetrics::Instance().write_memtable_rotation_count.fetch_add(1, std::memory_order_relaxed);
-#endif
-				break;
+				metrics.write_l0_wait_total_us.fetch_add(us, std::memory_order_relaxed);
+				metrics.write_l0_wait_count.fetch_add(1, std::memory_order_relaxed);
 			}
+		};
+#else
+		auto record_wait = [] { };
+#endif
+		auto retry = [this, group = std::move(group), next, record_wait, refill = reason == WriteRoom::Slowdown]() mutable {
+			record_wait();
+			if (refill)
+				write_coordinator_->RefillAfterSlowdown(group);
+			write_coordinator_->PlanGroup(std::move(group), next);
+		};
+		if (timed)
+		{
+			runtime_->DbWriteExecutor().SubmitAfter(delay, std::move(retry));
+			return;
 		}
 
+		// Check and register under the same mutex as flush, errors and shutdown.
+		// A notification only queues a recheck, never runs a writer under mutex_.
+		assert(!writer_retry_);
+		writer_retry_ = std::move(retry);
+	}
+
+	void DBImpl::PrepareNextLogLocked()
+	{
+		assert(!spare_log_ && !spare_log_number_);
+		if (shutting_down_.load(std::memory_order_acquire) || !bg_error_.ok())
+			return;
+		auto guard = operations_.TryEnter(kBackgroundSlot);
+		if (!guard)
+			return;
+
+		// Reserve before creation so the file cannot collide with compaction.
+		// Recovery already permits empty logs above the MANIFEST log floor.
+		spare_log_number_ = versions_->NewFileNumber();
+		runtime_->BlockingIoExecutor().Submit([this, number = spare_log_number_, guard = std::move(guard)]() mutable {
+			auto file = env_->NewWritableFile(LogFileName(dbname_, number));
+			auto next = file ? std::make_unique<LogFileGuard>(std::move(*file)) : nullptr;
+			{
+				std::unique_lock lock(mutex_);
+				assert(spare_log_number_ == number && !spare_log_);
+				if (next)
+					spare_log_ = std::move(next);
+				else
+				{
+					// A speculative failure leaves the active log usable. Let the
+					// next rotation try a fresh number and report its own result.
+					spare_log_number_ = 0;
+#ifdef PRISM_RUNTIME_METRICS
+					RuntimeMetrics::Instance().write_wal_prepare_failures.fetch_add(1, std::memory_order_relaxed);
+#endif
+				}
+				if (!imm_ && writer_retry_)
+					NotifyBackgroundProgressLocked();
+			}
+			guard.Reset();
+		});
+	}
+
+	Result<DBImpl::WriteRoom> DBImpl::RotateMemTable(std::unique_lock<std::shared_mutex>& lock)
+	{
+#ifdef PRISM_RUNTIME_METRICS
+		const auto rotation_start = std::chrono::steady_clock::now();
+#endif
+		assert(lock.owns_lock() && !imm_ && versions_->PrevLogNumber() == 0);
+		assert(runtime_->BlockingIoExecutor().IsCurrentWorker());
+
+		// The previous group has finished its WAL append. The current drain
+		// excludes both the next writer and finalization while the mutex is free.
+		auto next = std::move(spare_log_);
+		const uint64_t new_log_number = next ? std::exchange(spare_log_number_, 0) : versions_->NewFileNumber();
+		auto retired = std::move(log_file_guard_);
+		lock.unlock();
+		if (!next)
+		{
+			auto file = env_->NewWritableFile(LogFileName(dbname_, new_log_number));
+			if (!file)
+			{
+				lock.lock();
+				log_file_guard_ = std::move(retired);
+				// Reuse only if no concurrent compaction allocated a later number.
+				versions_->ReuseFileNumber(new_log_number);
+				return std::unexpected(std::move(file.error()));
+			}
+			next = std::make_unique<LogFileGuard>(std::move(*file));
+		}
+#ifdef PRISM_RUNTIME_METRICS
+		else
+			RuntimeMetrics::Instance().write_wal_prepare_hits.fetch_add(1, std::memory_order_relaxed);
+#endif
+		auto close_status = retired->Close();
+		lock.lock();
+
+		// Close is irreversible. Keep ownership of the replacement even on
+		// error so finalization closes it. Never flush a failed retirement.
+		log_file_guard_ = std::move(next);
+		logfile_number_ = new_log_number;
+		if (!close_status.ok())
+		{
+			RecordBackgroundError(close_status);
+			return std::unexpected(std::move(close_status));
+		}
+
+		// A background error, stop or shutdown can arrive during either I/O.
+		// Recheck before publishing the memtable or reserving any sequence.
+		auto room = MakeRoomForWrite(WriteAttempt::Rotate);
+		if (!room || *room != WriteRoom::Rotate)
+			return room;
+
+		// Submit the speculative open after the triggering append completes.
+		// A single blocking worker must remain available for that append.
+		prepare_log_on_commit_ = true;
+		imm_ = mem_;
+		immutable_flush_requested_.store(true, std::memory_order_release);
+#ifdef PRISM_RUNTIME_METRICS
+		flush_requested_at_ = std::chrono::steady_clock::now();
+#endif
+		mem_ = new MemTable(internal_comparator_);
+		mem_->Ref();
+		if (options_.enable_write_pacing)
+			flush_pacer_.Begin(FlushPacer::Clock::now(), imm_->ApproximateMemoryUsage(), mem_->ApproximateMemoryUsage());
+		InstallSuperVersion();
+		MaybeScheduleCompaction();
+#ifdef PRISM_RUNTIME_METRICS
+		RuntimeMetrics::Instance().write_memtable_rotation_total_us.fetch_add(ElapsedUs(rotation_start), std::memory_order_relaxed);
+		RuntimeMetrics::Instance().write_memtable_rotation_count.fetch_add(1, std::memory_order_relaxed);
+#endif
+		return WriteRoom::Ready;
+	}
+
+	Status DBImpl::FlushRecoveryTable()
+	{
+		std::unique_lock lock(mutex_);
+		TableJob job(*this);
+		Status s = BuildMemTableLocked(mem_, job);
+		if (!s.ok())
+		{
+			job.DiscardLocked();
+			return s;
+		}
+		if (!job.files.empty())
+		{
+			const auto& file = job.files.front();
+			VersionEdit edit;
+			edit.AddFile(0, file.number, file.file_size, file.smallest, file.largest);
+			versions_->SetLastSequence(sequence_ - 1);
+			s = CommitVersionLocked(edit, &job);
+		}
+		mem_->Unref();
+		mem_ = new MemTable(internal_comparator_);
+		mem_->Ref();
 		return s;
 	}
 
@@ -2109,30 +2241,7 @@ namespace prism
 
 				if (mem_->ApproximateMemoryUsage() > options_.write_buffer_size)
 				{
-					const uint64_t table_number = versions_->NewFileNumber();
-					pending_outputs_.insert(table_number);
-					std::unique_ptr<Iterator> iter(mem_->NewIterator());
-
-					uint64_t file_size = 0;
-					InternalKey smallest;
-					InternalKey largest;
-					s = BuildTable(dbname_, env_, options_, table_cache_, table_number, iter.get(), &file_size, &smallest, &largest);
-					pending_outputs_.erase(table_number);
-					if (s.ok() && file_size > 0)
-					{
-						VersionEdit edit;
-						edit.AddFile(0, table_number, file_size, smallest, largest);
-						versions_->SetLastSequence(sequence_ - 1);
-						std::unique_lock<std::shared_mutex> lock(mutex_);
-						s = versions_->LogAndApply(&edit, &mutex_);
-						if (s.ok())
-						{
-							InstallSuperVersion();
-						}
-					}
-					mem_->Unref();
-					mem_ = new MemTable(internal_comparator_);
-					mem_->Ref();
+					s = FlushRecoveryTable();
 					if (!s.ok())
 					{
 						break;
@@ -2156,30 +2265,7 @@ namespace prism
 			// Flush any remaining recovered entries into an sstable and delete this log file.
 			if (mem_->ApproximateMemoryUsage() > 0)
 			{
-				const uint64_t table_number = versions_->NewFileNumber();
-				pending_outputs_.insert(table_number);
-				std::unique_ptr<Iterator> iter(mem_->NewIterator());
-
-				uint64_t file_size = 0;
-				InternalKey smallest;
-				InternalKey largest;
-				s = BuildTable(dbname_, env_, options_, table_cache_, table_number, iter.get(), &file_size, &smallest, &largest);
-				pending_outputs_.erase(table_number);
-				if (s.ok() && file_size > 0)
-				{
-					VersionEdit edit;
-					edit.AddFile(0, table_number, file_size, smallest, largest);
-					versions_->SetLastSequence(sequence_ - 1);
-					std::unique_lock<std::shared_mutex> lock(mutex_);
-					s = versions_->LogAndApply(&edit, &mutex_);
-					if (s.ok())
-					{
-						InstallSuperVersion();
-					}
-				}
-				mem_->Unref();
-				mem_ = new MemTable(internal_comparator_);
-				mem_->Ref();
+				s = FlushRecoveryTable();
 				if (!s.ok())
 				{
 					return s;
@@ -2217,6 +2303,8 @@ namespace prism
 		std::optional<Result<std::string>> Probe(DBImpl& db, const ReadOptions& options, const Slice& key)
 		{
 			guard = db.AcquirePointRead();
+			if (!guard.operation)
+				return std::unexpected(Status::Shutdown());
 			auto* view = guard.view;
 			if (view == nullptr)
 			{
@@ -2276,7 +2364,7 @@ namespace prism
 		if (auto result = read.Probe(*this, read_options, key))
 		{
 			// Completion may release the last DB handle, even on an inline hit.
-			read.guard = {};
+			read.guard = { };
 			completion(std::move(*result));
 			return;
 		}
@@ -2299,8 +2387,8 @@ namespace prism
 				    state->internal_key, &state->table_state, &SaveValue, [self = std::move(self)](Status status) mutable {
 					    if (status.ok() && !self->table_state.value_found)
 					    {
-						    const auto* next = self->cursor.Next(
-						        *self->guard.view->current, self->guard.db->internal_comparator_, self->internal_key);
+						    const auto* next
+						        = self->cursor.Next(*self->guard.view->current, self->guard.db->internal_comparator_, self->internal_key);
 						    if (next != nullptr)
 						    {
 							    ReadTable(std::move(self), next);
@@ -2343,7 +2431,8 @@ namespace prism
 		return AsyncWriteOp(*write_coordinator_, keep_alive, release_keep_alive, write_options, std::move(batch));
 	}
 
-	Status DBImpl::PlanWriteGroupForCoordinator(std::span<WriteRequestState* const> requests, WriteBatch* merged, WritePlan* plan)
+	std::optional<Status> DBImpl::PlanWriteGroupForCoordinator(
+	    std::vector<WriteRequestState*>& requests, WriteBatch* merged, WritePlan* plan, WriteAttempt attempt)
 	{
 		std::size_t total_count = 0;
 		for (WriteRequestState* request : requests)
@@ -2365,27 +2454,35 @@ namespace prism
 			const auto make_room_start = std::chrono::steady_clock::now();
 #endif
 
-			Status s = MakeRoomForWrite(false, lock);
+			auto room = MakeRoomForWrite(attempt);
+			if (attempt == WriteAttempt::Rotate && room && *room == WriteRoom::Rotate)
+				room = RotateMemTable(lock);
 #ifdef PRISM_RUNTIME_METRICS
 			RuntimeMetrics::Instance().write_make_room_total_us.fetch_add(ElapsedUs(make_room_start), std::memory_order_relaxed);
 			RuntimeMetrics::Instance().write_plan_mutex_count.fetch_add(1, std::memory_order_relaxed);
 			const auto mutex_start = std::chrono::steady_clock::now();
 #endif
-			if (!s.ok())
+			if (!room)
+				return std::move(room.error());
+			if (*room != WriteRoom::Ready)
 			{
-#ifdef PRISM_RUNTIME_METRICS
-				RuntimeMetrics::Instance().write_plan_mutex_total_us.fetch_add(ElapsedUs(mutex_start), std::memory_order_relaxed);
-#endif
-				return s;
-			}
-			if (log_file_guard_ == nullptr || log_file_guard_->writer() == nullptr || log_file_guard_->file() == nullptr)
-			{
-#ifdef PRISM_RUNTIME_METRICS
-				RuntimeMetrics::Instance().write_plan_mutex_total_us.fetch_add(ElapsedUs(mutex_start), std::memory_order_relaxed);
-#endif
-				return Status::InvalidArgument("log file not open");
+				DeferWriteLocked(std::move(requests), *room, attempt);
+				return std::nullopt;
 			}
 
+			if (imm_ && attempt == WriteAttempt::Initial && options_.enable_write_pacing)
+			{
+				const auto delay = flush_pacer_.Delay(FlushPacer::Clock::now(), mem_->ApproximateMemoryUsage(), options_.write_buffer_size);
+				if (delay.count() > 0)
+				{
+					DeferWriteLocked(std::move(requests), WriteRoom::Pace, attempt, delay);
+					return std::nullopt;
+				}
+			}
+
+			// No sequence or WAL reservation has been made yet.
+			if (shutting_down_.load(std::memory_order_acquire))
+				return Status::Shutdown();
 			SequenceNumber next_sequence = sequence_;
 			for (WriteRequestState* request : requests)
 			{
@@ -2412,6 +2509,7 @@ namespace prism
 			RuntimeMetrics::Instance().write_plan_mutex_total_us.fetch_add(ElapsedUs(mutex_start), std::memory_order_relaxed);
 #endif
 		}
+
 		plan->commit_batch = std::move(*merged);
 		return Status::OK();
 	}
@@ -2434,7 +2532,7 @@ namespace prism
 		RecordBackgroundError(status);
 	}
 
-	Status DBImpl::CommitWriteGroupForCoordinator(std::span<WriteRequestState* const> requests, const WritePlan& plan)
+	Status DBImpl::CommitWriteGroupForCoordinator(const WritePlan& plan)
 	{
 #ifdef PRISM_RUNTIME_METRICS
 		const auto commit_start = std::chrono::steady_clock::now();
@@ -2450,10 +2548,6 @@ namespace prism
 				RuntimeMetrics::Instance().write_apply_batch_iterations_total.fetch_add(1, std::memory_order_relaxed);
 #endif
 				apply_status = ApplyBatch(plan.commit_batch, plan.commit_target);
-			}
-			for (WriteRequestState* request : requests)
-			{
-				request->status = apply_status;
 			}
 #ifdef PRISM_RUNTIME_METRICS
 			RuntimeMetrics::Instance().write_apply_total_us.fetch_add(ElapsedUs(apply_start), std::memory_order_relaxed);
@@ -2478,6 +2572,10 @@ namespace prism
 #endif
 			std::unique_lock<std::shared_mutex> lock(mutex_);
 			visible_sequence_.store(plan.visible_sequence, std::memory_order_release);
+			if (imm_ && options_.enable_write_pacing)
+				flush_pacer_.RecordGroup();
+			if (std::exchange(prepare_log_on_commit_, false)) [[unlikely]]
+				PrepareNextLogLocked();
 #ifdef PRISM_RUNTIME_METRICS
 			RuntimeMetrics::Instance().write_publish_mutex_total_us.fetch_add(ElapsedUs(mutex_start), std::memory_order_relaxed);
 			RuntimeMetrics::Instance().write_publish_mutex_count.fetch_add(1, std::memory_order_relaxed);
@@ -2493,6 +2591,8 @@ namespace prism
 	std::unique_ptr<Iterator> DBImpl::NewIterator(const ReadOptions& read_options)
 	{
 		auto read_guard = AcquirePointRead();
+		if (!read_guard.operation)
+			return std::unique_ptr<Iterator>(NewErrorIterator(Status::Shutdown()));
 		SuperVersion* sv = read_guard.view;
 		if (sv == nullptr)
 		{
@@ -2526,13 +2626,34 @@ namespace prism
 
 		Iterator* internal_iter = NewMergingIterator(&internal_comparator_, children.data(), static_cast<int>(children.size()));
 		auto iter = std::make_unique<DBIter>(internal_comparator_.user_comparator(), internal_iter, snapshot);
-		iter->RegisterCleanup([](void*, void* arg) { reinterpret_cast<SuperVersion*>(arg)->Unref(); }, nullptr, sv);
+		{
+			// Publish the long-lived handle atomically with respect to Close.
+			// During construction the point-read guard covers all resources.
+			std::lock_guard lock(close_mutex_);
+			if (shutting_down_.load(std::memory_order_acquire))
+			{
+				iter.reset();
+				sv->Unref();
+				return std::unique_ptr<Iterator>(NewErrorIterator(Status::Shutdown()));
+			}
+			++active_iterators_;
+		}
+		iter->RegisterCleanup(
+		    [](void* db, void* view) {
+			    static_cast<SuperVersion*>(view)->Unref();
+			    auto* impl = static_cast<DBImpl*>(db);
+			    std::lock_guard lock(impl->close_mutex_);
+			    --impl->active_iterators_;
+		    },
+		    this, sv);
 		return iter;
 	}
 
 	Snapshot DBImpl::CaptureSnapshot()
 	{
 		std::lock_guard<std::shared_mutex> lock(mutex_);
+		if (shutting_down_.load(std::memory_order_acquire))
+			return { };
 		const SequenceNumber snapshot_sequence = visible_sequence_.load(std::memory_order_acquire);
 		auto node = snapshot_registry_->Register(snapshot_sequence);
 		return Snapshot(std::make_shared<SnapshotState>(snapshot_sequence, snapshot_registry_, std::move(node)));
@@ -2597,6 +2718,7 @@ namespace prism
 	{
 		std::lock_guard<std::shared_mutex> lock(mutex_);
 		bg_error_ = status;
+		NotifyBackgroundProgressLocked();
 	}
 
 	void DBImpl::TEST_HoldBackgroundCompaction(bool hold)
@@ -2605,7 +2727,7 @@ namespace prism
 		hold_background_compaction_ = hold;
 		if (!hold)
 		{
-			background_work_finished_signal_.notify_all();
+			NotifyBackgroundProgressLocked();
 		}
 	}
 
@@ -2618,7 +2740,7 @@ namespace prism
 	void DBImpl::TEST_SignalBackgroundWorkFinished()
 	{
 		std::lock_guard<std::shared_mutex> lock(mutex_);
-		background_work_finished_signal_.notify_all();
+		NotifyBackgroundProgressLocked();
 	}
 
 	void DBImpl::TEST_ScheduleCompaction()
@@ -2639,51 +2761,32 @@ namespace prism
 		std::lock_guard<std::shared_mutex> lock(mutex_);
 		VersionEdit edit;
 		edit.AddFile(level, number, file_size, smallest, largest);
-		Status s = versions_->LogAndApply(&edit, &mutex_);
-		if (s.ok())
-		{
-			InstallSuperVersion();
-		}
+		if (installing_version_)
+			return Status::Busy("version install in progress");
+		Status s = CommitVersionLocked(edit);
+		DrainReadyInstallsLocked();
 		return s;
 	}
 
 	Status DBImpl::TEST_RunPickedCompaction()
 	{
 		std::unique_lock<std::shared_mutex> lock(mutex_);
-		Compaction* compaction = versions_->PickCompaction();
-		if (compaction == nullptr)
-		{
+		if (merge_job_ || installing_version_)
+			return Status::Busy("compaction in progress");
+		std::unique_ptr<Compaction> compaction(versions_->PickCompaction());
+		if (!compaction)
 			return Status::InvalidArgument("no compaction candidate");
-		}
 
 		StopSource stop_source;
-		CompactionWorkResult result;
-		Status s = DoCompactionWork(compaction, stop_source.Token(), &result);
-		if (s.ok() && result.completed)
-		{
-			s = InstallCompactionResults(compaction, result.outputs, result.total_bytes);
-			if (s.ok())
-			{
-				RemoveObsoleteFiles();
-			}
-			else
-			{
-				for (const FileMetaData& out : result.outputs)
-				{
-					env_->RemoveFile(TableFileName(dbname_, out.number));
-				}
-			}
-		}
-		compaction->ReleaseInputs();
-		delete compaction;
-		return s;
+		return RunMergeLocked(std::move(compaction), stop_source.Token(), false);
 	}
 
 	Status DBImpl::TEST_RunBackgroundCompactionOnce()
 	{
 		std::unique_lock<std::shared_mutex> lock(mutex_);
 		StopSource stop_source;
-		BackgroundCompaction(stop_source.Token());
+		Operations::Guard guard;
+		BackgroundCompaction(stop_source.Token(), imm_ != nullptr, guard);
 		return bg_error_;
 	}
 
@@ -2700,7 +2803,7 @@ namespace prism
 		{
 			compaction_controller_->RequestStop();
 		}
-		background_work_finished_signal_.notify_all();
+		NotifyBackgroundProgressLocked();
 	}
 
 	bool DBImpl::TEST_HasInFlightCompaction() const
@@ -2721,6 +2824,8 @@ namespace prism
 		// Acquire shared lock for mutex-protected state.
 		std::shared_lock<std::shared_mutex> lock(mutex_);
 
+		if (shutting_down_.load(std::memory_order_acquire))
+			return snapshot;
 		snapshot.compaction_start_count = static_cast<uint64_t>(background_compaction_start_count_);
 		snapshot.compaction_in_flight = compaction_controller_ != nullptr && compaction_controller_->HasInFlightWork();
 		snapshot.flush_in_flight = imm_ != nullptr;

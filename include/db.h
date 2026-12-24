@@ -40,6 +40,10 @@ namespace prism
 		static Result<Database> Open(const Options& options, const std::string& dbname);
 		static Result<Database> Open(const std::string& dbname);
 
+		// Reject new operations and drain admitted work. Active iterators
+		// return Busy without closing. Repeated closes return the same result.
+		Status Close();
+
 		Status Put(const WriteOptions& options, const Slice& key, const Slice& value);
 		Status Put(const Slice& key, const Slice& value) { return Put(WriteOptions(), key, value); }
 
@@ -55,6 +59,7 @@ namespace prism
 		std::unique_ptr<Iterator> NewIterator(const ReadOptions& options);
 
 		// Captures a cheap-copy Snapshot RAII handle for point-in-time reads.
+		// Returns an empty handle once shutdown starts.
 		// Store it in the snapshot_handle field on ReadOptions when issuing snapshot reads.
 		Snapshot CaptureSnapshot();
 
@@ -65,7 +70,7 @@ namespace prism
 
 		explicit Database(std::unique_ptr<DBImpl> impl);
 
-		std::unique_ptr<DBImpl> impl_;
+		std::shared_ptr<DBImpl> impl_;
 	};
 
 	Status DestroyDB(const std::string& dbname, const Options& options);

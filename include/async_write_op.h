@@ -1,11 +1,11 @@
 #ifndef PRISM_ASYNC_WRITE_OP_H
 #define PRISM_ASYNC_WRITE_OP_H
 
+#include "continuation.h"
 #include "options.h"
 #include "status.h"
 #include "write_batch.h"
 
-#include <atomic>
 #include <condition_variable>
 #include <coroutine>
 #include <memory>
@@ -24,21 +24,16 @@ namespace prism
 			bool done = false;
 		};
 
-		static constexpr int kSubmitting = 0;
-		static constexpr int kCompleted = 1;
-		static constexpr int kSuspended = 2;
-
 		WriteRequestState(WriteOptions write_options, WriteBatch write_batch, BlockingWait* blocking_wait = nullptr);
 
 		void WaitBlocking();
-		bool TrySuspend() noexcept;
-		void Complete(Status completion_status);
+		// Returns true only when the suspended coroutine needs resumption.
+		bool Publish(Status completion_status);
 
 		WriteOptions options;
 		WriteBatch batch;
 		Status status;
-		std::atomic<int> state{ kSubmitting };
-		std::coroutine_handle<> continuation;
+		Continuation continuation;
 		BlockingWait* blocking_wait = nullptr;
 	};
 
@@ -56,6 +51,11 @@ namespace prism
 		AsyncWriteOp(AsyncWriteOp&&) noexcept;
 		AsyncWriteOp& operator=(AsyncWriteOp&&) noexcept;
 
+		AsyncWriteOp ResumeOn(ResumeTarget target) && noexcept
+		{
+			state_->continuation.Bind(target);
+			return std::move(*this);
+		}
 		Awaiter operator co_await() && noexcept;
 
 	private:

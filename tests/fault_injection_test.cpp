@@ -5,6 +5,7 @@
 // here to keep the footprint minimal.
 
 #include "db.h"
+#include "db_impl.h"
 #include "env.h"
 #include "filename.h"
 #include "comparator.h"
@@ -186,13 +187,6 @@ private:
 	std::atomic<bool> fail_remove_;
 	std::atomic<bool> fail_get_children_;
 };
-
-// ===========================================================================
-// TODO(wal-rotation): Test coverage for retired-close & group-commit WAL paths
-// - retired-close failure + group append/sync failure fanout
-// - off-mutex retired-close unblock + sticky error handling
-// - grouped WAL append/sync fanout with failure propagation
-// ===========================================================================
 
 // ===========================================================================
 // Test fixture
@@ -561,8 +555,9 @@ TEST_F(FaultInjectionTest, WalCloseFailureDoesNotPoisonReopen)
 		// Inject close failure on the WAL file.
 		env_->SetFailClose(true);
 
-		// Close the DB - destructor calls CloseLogFile which should fail.
-		// The error is logged/recorded but the DB should still be destructible.
+		auto closed = db.Close();
+		EXPECT_TRUE(closed.IsIOError()) << closed.ToString();
+		EXPECT_EQ(db.Close().ToString(), closed.ToString());
 	}
 
 	// Clear fault injection for reopen.
@@ -577,4 +572,80 @@ TEST_F(FaultInjectionTest, WalCloseFailureDoesNotPoisonReopen)
 	auto get_result = reopened_db.Get(ReadOptions(), "key1");
 	EXPECT_TRUE(get_result.has_value()) << get_result.error().ToString();
 	EXPECT_EQ(get_result.value(), "value1");
+}
+
+TEST_F(FaultInjectionTest, FailedFlushSyncKeepsBothLogsRecoverableWithoutPublishingAnSst)
+{
+	Options options;
+	options.env = env_.get();
+	options.create_if_missing = true;
+	options.write_buffer_size = 8192;
+	auto db = DBImpl::OpenInternal(options, tmp_path_);
+	ASSERT_TRUE(db);
+	(*db)->TEST_HoldBackgroundCompaction(true);
+	const std::string large(16384, 's');
+	ASSERT_TRUE((*db)->Put("seed", large).ok());
+	ASSERT_TRUE((*db)->Put("next", large).ok());
+	ASSERT_TRUE((*db)->TEST_HasImmutableMemTable());
+
+	// Only the SST sync can run before the next rotation is allowed.
+	env_->SetFailSync(true);
+	(*db)->TEST_HoldBackgroundCompaction(false);
+	auto failed = (*db)->Put("rejected", "never");
+	env_->SetFailSync(false);
+	EXPECT_TRUE(failed.IsIOError());
+	EXPECT_TRUE((*db)->TEST_HasImmutableMemTable());
+	EXPECT_TRUE((*db)->TEST_PendingOutputsEmpty());
+	for (int level = 0; level < kNumLevels; ++level)
+		EXPECT_EQ((*db)->TEST_NumLevelFiles(level), 0);
+	ASSERT_TRUE((*db)->Close().ok());
+
+	auto recovered = Database::Open(options, tmp_path_);
+	ASSERT_TRUE(recovered);
+	EXPECT_EQ(recovered->Get("seed").value_or(""), large);
+	EXPECT_EQ(recovered->Get("next").value_or(""), large);
+	auto rejected = recovered->Get("rejected");
+	ASSERT_FALSE(rejected);
+	EXPECT_TRUE(rejected.error().IsNotFound());
+}
+
+TEST_F(FaultInjectionTest, RotationOpenCanRetryButFailedRetirementStopsWrites)
+{
+	Options options;
+	options.env = env_.get();
+	options.create_if_missing = true;
+	options.write_buffer_size = 8192;
+	const std::string seed(16384, 's');
+	auto db = Database::Open(options, tmp_path_);
+	ASSERT_TRUE(db);
+	ASSERT_TRUE(db->Put("seed", seed).ok());
+
+	env_->SetFailNewWritableFile(true);
+	EXPECT_TRUE(db->Put("rejected", "open").IsIOError());
+	env_->SetFailNewWritableFile(false);
+	ASSERT_TRUE(db->Put("retry", seed).ok());
+
+	// Reopen with a fresh active log to isolate the next rotation from flush.
+	ASSERT_TRUE(db->Close().ok());
+	auto active = Database::Open(options, tmp_path_);
+	ASSERT_TRUE(active);
+	ASSERT_TRUE(active->Put("last", seed).ok());
+	env_->SetFailClose(true);
+	auto failed = active->Put("rejected", "close");
+	EXPECT_TRUE(failed.IsIOError());
+	env_->SetFailClose(false);
+	EXPECT_EQ(active->Put("rejected", "later").ToString(), failed.ToString());
+	ASSERT_TRUE(active->Close().ok());
+
+	auto recovered = Database::Open(options, tmp_path_);
+	ASSERT_TRUE(recovered);
+	for (const char* key : { "seed", "retry", "last" })
+	{
+		auto value = recovered->Get(key);
+		ASSERT_TRUE(value);
+		EXPECT_EQ(*value, seed);
+	}
+	auto absent = recovered->Get("rejected");
+	ASSERT_FALSE(absent);
+	EXPECT_TRUE(absent.error().IsNotFound());
 }
