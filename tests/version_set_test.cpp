@@ -1,4 +1,7 @@
+#include <filesystem>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <unistd.h>
@@ -207,6 +210,36 @@ namespace prism
 #else
 		std::fprintf(stderr, "This test should run in debug mode\n");
 #endif
+	}
+
+	TEST_F(VersionSetTest, RescansSkippedL0FilesAndUsesCustomOrderingForBothBounds)
+	{
+		struct ReverseComparator final: Comparator
+		{
+			int Compare(const Slice& a, const Slice& b) const override { return b.compare(a); }
+			const char* Name() const override { return "test.reverse"; }
+			void FindShortestSeparator(std::string*, const Slice&) const override { }
+			void FindShortSuccessor(std::string*) const override { }
+		} reverse;
+		Options options;
+		InternalKeyComparator cmp(&reverse);
+		VersionSet versions(&options, cmp);
+		auto* v = versions.current();
+		// [m,g] is visited before the [w,j] bridge. The expanded range
+		// [z,g] must include both L1 boundaries in reverse user-key order.
+		v->AddFile(0, NewVersionFile(6, 512, "z", "t"));
+		v->AddFile(0, NewVersionFile(5, 512, "m", "g"));
+		v->AddFile(0, NewVersionFile(4, 512, "w", "j"));
+		v->AddFile(0, NewVersionFile(3, 512, "c", "a"));
+		v->AddFile(1, NewVersionFile(2, 512, "y", "y"));
+		v->AddFile(1, NewVersionFile(1, 512, "h", "h"));
+		versions.Finalize(v);
+
+		std::unique_ptr<Compaction> picked(versions.PickCompaction());
+		ASSERT_TRUE(picked);
+		ASSERT_EQ(picked->num_input_files(0), 3);
+		EXPECT_EQ(picked->input(0, 1)->number, 5u);
+		EXPECT_EQ(picked->num_input_files(1), 2);
 	}
 
 	TEST_F(VersionSetTest, FinalizeUsesFileCountForLevelZero)
@@ -560,6 +593,48 @@ namespace prism
 			}
 		}
 		prism::Env::Default()->RemoveDir(tmp_dir);
+	}
+
+	TEST_F(VersionSetTest, ManifestInstallPreservesReservationsMadeWhileUnlocked)
+	{
+		// SetCurrentFile renames CURRENT while LogAndApply has released mu.
+		class RenameHookEnv final: public EnvWrapper
+		{
+		public:
+			using EnvWrapper::EnvWrapper;
+			std::function<void()> on_install;
+
+			Status RenameFile(const std::string& from, const std::string& to) override
+			{
+				on_install();
+				return target()->RenameFile(from, to);
+			}
+		} env(Env::Default());
+
+		auto dir = env.GetTestDirectory();
+		ASSERT_TRUE(dir);
+		const auto path = *dir + "/manifest_reservation_" + std::to_string(::getpid());
+		std::filesystem::create_directories(path);
+		Options options;
+		options.env = &env;
+		VersionSet versions(path, &options, nullptr, &icmp_);
+		std::shared_mutex mu;
+		uint64_t wal = 0;
+		env.on_install = [&] {
+			std::unique_lock lock(mu);
+			wal = versions.NewFileNumber();
+			versions.SetLastSequence(17);
+		};
+		VersionEdit edit;
+		{
+			std::unique_lock lock(mu);
+			ASSERT_TRUE(versions.LogAndApply(&edit, &mu).ok());
+		}
+		EXPECT_GT(wal, versions.ManifestFileNumber());
+		EXPECT_GT(versions.NewFileNumber(), wal);
+		EXPECT_EQ(versions.LastSequence(), 17u);
+		EXPECT_TRUE(versions.CloseManifest().ok());
+		std::filesystem::remove_all(path);
 	}
 
 } // namespace prism

@@ -34,7 +34,8 @@ namespace prism
 		return sum;
 	}
 
-	static void GetRange(const std::vector<FileMetaData*>& inputs, InternalKey* smallest, InternalKey* largest)
+	static void GetRange(
+	    const InternalKeyComparator& icmp, const std::vector<FileMetaData*>& inputs, InternalKey* smallest, InternalKey* largest)
 	{
 		assert(!inputs.empty());
 		smallest->Clear();
@@ -42,23 +43,23 @@ namespace prism
 		for (size_t i = 0; i < inputs.size(); ++i)
 		{
 			FileMetaData* file = inputs[i];
-			if (i == 0 || file->smallest.Encode().compare(smallest->Encode()) < 0)
+			if (i == 0 || icmp.Compare(file->smallest, *smallest) < 0)
 			{
 				*smallest = file->smallest;
 			}
-			if (i == 0 || file->largest.Encode().compare(largest->Encode()) > 0)
+			if (i == 0 || icmp.Compare(file->largest, *largest) > 0)
 			{
 				*largest = file->largest;
 			}
 		}
 	}
 
-	static void GetRange2(
-	    const std::vector<FileMetaData*>& inputs1, const std::vector<FileMetaData*>& inputs2, InternalKey* smallest, InternalKey* largest)
+	static void GetRange2(const InternalKeyComparator& icmp, const std::vector<FileMetaData*>& inputs1,
+	    const std::vector<FileMetaData*>& inputs2, InternalKey* smallest, InternalKey* largest)
 	{
 		std::vector<FileMetaData*> all = inputs1;
 		all.insert(all.end(), inputs2.begin(), inputs2.end());
-		GetRange(all, smallest, largest);
+		GetRange(icmp, all, smallest, largest);
 	}
 
 	static bool FindLargestKey(const InternalKeyComparator& icmp, const std::vector<FileMetaData*>& files, InternalKey* largest_key)
@@ -239,19 +240,14 @@ namespace prism
 				{
 					break;
 				}
-				if (level + 2 < kNumLevels)
+				// Use the same grandparent budget as a trivial compaction.
+				// Higher levels are disjoint, so skip the scan for an empty range.
+				if (level + 2 < kNumLevels && OverlapInLevel(level + 2, &smallest_user_key, &largest_user_key))
 				{
 					std::vector<FileMetaData*> overlaps;
 					GetOverlappingInputs(level + 2, &start, &limit, &overlaps);
-					int64_t sum = 0;
-					for (FileMetaData* f : overlaps)
-					{
-						sum += static_cast<int64_t>(f->file_size);
-					}
-					if (sum > 20 * 1048576)
-					{
+					if (static_cast<uint64_t>(TotalFileSize(overlaps)) > MaxGrandParentOverlapBytes(vset_->options_))
 						break;
-					}
 				}
 				++level;
 			}
@@ -279,17 +275,33 @@ namespace prism
 			user_end = end->user_key();
 		}
 		const Comparator* ucmp = vset_->Comparator()->user_comparator();
-		for (FileMetaData* f : files_[level])
+		const auto& files = files_[level];
+		for (size_t i = 0; i < files.size();)
 		{
-			if (end != nullptr && ucmp->Compare(f->smallest.user_key(), user_end) > 0)
-			{
+			FileMetaData* f = files[i++];
+			const Slice lo = f->smallest.user_key();
+			const Slice hi = f->largest.user_key();
+			if ((end && ucmp->Compare(lo, user_end) > 0) || (begin && ucmp->Compare(hi, user_begin) < 0))
 				continue;
-			}
-			if (begin != nullptr && ucmp->Compare(f->largest.user_key(), user_begin) < 0)
-			{
-				continue;
-			}
+
 			inputs->push_back(f);
+			if (level != 0)
+				continue;
+
+			// L0 is ordered by recency. An overlapping file can extend the
+			// range into a file already skipped. Leaving that file in L0 can
+			// hide a newer value moved to L1. Restart in the original order.
+			const bool extend_left = begin && ucmp->Compare(lo, user_begin) < 0;
+			const bool extend_right = end && ucmp->Compare(hi, user_end) > 0;
+			if (extend_left || extend_right)
+			{
+				if (extend_left)
+					user_begin = lo;
+				if (extend_right)
+					user_end = hi;
+				inputs->clear();
+				i = 0;
+			}
 		}
 	}
 
@@ -314,14 +326,16 @@ namespace prism
 		current_->Ref();
 	}
 
-	VersionSet::~VersionSet()
+	Status VersionSet::CloseManifest()
 	{
 		descriptor_log_.reset();
-		if (descriptor_file_ != nullptr)
-		{
-			descriptor_file_->Close();
-			descriptor_file_.reset();
-		}
+		auto file = std::move(descriptor_file_);
+		return file ? file->Close() : Status::OK();
+	}
+
+	VersionSet::~VersionSet()
+	{
+		CloseManifest();
 		if (current_ != nullptr)
 		{
 			current_->Unref();
@@ -372,17 +386,18 @@ namespace prism
 			edit->SetPrevLogNumber(prev_log_number_);
 		}
 
-		uint64_t next_file_number = next_file_number_;
 		uint64_t manifest_file_number = manifest_file_number_;
 		std::string new_manifest_file;
 		bool created_new_manifest = false;
 		if (!descriptor_log_)
 		{
-			manifest_file_number = next_file_number++;
+			manifest_file_number = NewFileNumber();
 			created_new_manifest = true;
 		}
 
-		edit->SetNextFile(next_file_number);
+		// Persist a snapshot only. WAL rotations and writes can advance the
+		// live counters during MANIFEST I/O, so never assign these values back.
+		edit->SetNextFile(next_file_number_);
 		edit->SetLastSequence(last_sequence_);
 
 		std::unique_ptr<Version> v(NewVersion());
@@ -440,8 +455,6 @@ namespace prism
 			manifest_file_number_ = manifest_file_number;
 			log_number_ = edit->GetLogNumber();
 			prev_log_number_ = edit->GetPrevLogNumber();
-			next_file_number_ = edit->GetNextFileNumber();
-			last_sequence_ = edit->GetLastSequence();
 		}
 		else if (!new_manifest_file.empty())
 		{
@@ -838,7 +851,7 @@ namespace prism
 		{
 			InternalKey smallest;
 			InternalKey largest;
-			GetRange(c->inputs_[0], &smallest, &largest);
+			GetRange(*icmp_, c->inputs_[0], &smallest, &largest);
 			current_->GetOverlappingInputs(0, &smallest, &largest, &c->inputs_[0]);
 			assert(!c->inputs_[0].empty());
 		}
@@ -876,14 +889,14 @@ namespace prism
 		InternalKey largest;
 
 		AddBoundaryInputs(*icmp_, current_->files_[level], &c->inputs_[0]);
-		GetRange(c->inputs_[0], &smallest, &largest);
+		GetRange(*icmp_, c->inputs_[0], &smallest, &largest);
 
 		current_->GetOverlappingInputs(level + 1, &smallest, &largest, &c->inputs_[1]);
 		AddBoundaryInputs(*icmp_, current_->files_[level + 1], &c->inputs_[1]);
 
 		InternalKey all_start;
 		InternalKey all_limit;
-		GetRange2(c->inputs_[0], c->inputs_[1], &all_start, &all_limit);
+		GetRange2(*icmp_, c->inputs_[0], c->inputs_[1], &all_start, &all_limit);
 
 		if (!c->inputs_[1].empty())
 		{
@@ -897,7 +910,7 @@ namespace prism
 			{
 				InternalKey new_start;
 				InternalKey new_limit;
-				GetRange(expanded0, &new_start, &new_limit);
+				GetRange(*icmp_, expanded0, &new_start, &new_limit);
 				std::vector<FileMetaData*> expanded1;
 				current_->GetOverlappingInputs(level + 1, &new_start, &new_limit, &expanded1);
 				AddBoundaryInputs(*icmp_, current_->files_[level + 1], &expanded1);
@@ -907,7 +920,7 @@ namespace prism
 					largest = new_limit;
 					c->inputs_[0] = expanded0;
 					c->inputs_[1] = expanded1;
-					GetRange2(c->inputs_[0], c->inputs_[1], &all_start, &all_limit);
+					GetRange2(*icmp_, c->inputs_[0], c->inputs_[1], &all_start, &all_limit);
 				}
 			}
 		}
@@ -1178,6 +1191,26 @@ namespace prism
 		{
 			input_version_->Unref();
 		}
+	}
+
+	bool Compaction::CanInstall(const Version* current) const
+	{
+		if (current == input_version_)
+			return true;
+
+		// A concurrent flush can only prepend new L0 files. The builder
+		// shares unchanged file metadata with the pinned input version.
+		// Reject other changes, including a changed base for tombstone drops.
+		const auto& before = input_version_->files(0);
+		const auto& after = current->files(0);
+		if (after.size() < before.size() || !std::equal(before.rbegin(), before.rend(), after.rbegin()))
+			return false;
+		for (int level = 1; level < kNumLevels; ++level)
+		{
+			if (current->files(level) != input_version_->files(level))
+				return false;
+		}
+		return true;
 	}
 
 	bool Compaction::IsTrivialMove() const

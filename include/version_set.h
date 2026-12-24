@@ -82,6 +82,7 @@ namespace prism
 		VersionSet(const VersionSet&) = delete;
 		VersionSet& operator=(const VersionSet&) = delete;
 		~VersionSet();
+		Status CloseManifest();
 
 		class Builder
 		{
@@ -192,6 +193,7 @@ namespace prism
 		FileMetaData* input(int which, int i) const { return inputs_[which][i]; }
 
 		bool IsTrivialMove() const;
+		bool CanInstall(const Version* current) const;
 		void AddInputDeletions(VersionEdit* edit);
 		bool IsBaseLevelForKey(const Slice& user_key);
 		bool ShouldStopBefore(const Slice& internal_key);
