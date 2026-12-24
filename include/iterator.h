@@ -60,9 +60,9 @@ namespace prism
 		~EmptyIterator() override = default;
 
 		bool Valid() const override { return false; }
-		void Seek(const Slice& target) override {}
-		void SeekToFirst() override {}
-		void SeekToLast() override {}
+		void Seek(const Slice& target) override { }
+		void SeekToFirst() override { }
+		void SeekToLast() override { }
 		void Next() override { assert(false); }
 		void Prev() override { assert(false); }
 		Slice key() const override

@@ -39,7 +39,7 @@ namespace prism
 
 		private:
 			WritableFile* dest_;
-			int block_offset_;  // Current offset in block
+			int block_offset_; // Current offset in block
 		};
 	} // namespace log
 }

@@ -15,7 +15,10 @@
 
 // Forward-declared to avoid exposing internal runtime types in public header.
 // Defined in src/async_runtime.h; included in src/async_env.cpp.
-namespace prism { class AsyncRuntime; }
+namespace prism
+{
+	class AsyncRuntime;
+}
 
 namespace prism
 {
@@ -24,10 +27,7 @@ namespace prism
 	// Read callbacks run asynchronously on the blocking I/O executor, even for
 	// empty reads. Keep file and dst alive until completion and avoid waiting
 	// for other work on that executor from the callback.
-	void ReadAtAsyncCallback(AsyncRuntime& runtime,
-	    RandomAccessFile& file,
-	    uint64_t offset,
-	    std::span<std::byte> dst,
+	void ReadAtAsyncCallback(AsyncRuntime& runtime, RandomAccessFile& file, uint64_t offset, std::span<std::byte> dst,
 	    std::move_only_function<void(Result<std::size_t>)> completion);
 
 	class AsyncReadAtOp

@@ -63,9 +63,8 @@ namespace prism
 	public:
 		using Job = InlineJob;
 
-		explicit BlockingExecutor(std::size_t thread_count = 1,
-		    BlockingExecutorRole role = BlockingExecutorRole::kGeneric,
-		    BlockingExecutorOptions options = {}, CpuThreadPool* resume_pool = nullptr);
+		explicit BlockingExecutor(std::size_t thread_count = 1, BlockingExecutorRole role = BlockingExecutorRole::kGeneric,
+		    BlockingExecutorOptions options = { }, CpuThreadPool* resume_pool = nullptr);
 		~BlockingExecutor();
 
 		BlockingExecutor(const BlockingExecutor&) = delete;
@@ -130,8 +129,8 @@ namespace prism
 	public:
 		using Job = InlineJob;
 
-		explicit SerialExecutor(CpuThreadPool* resume_pool = nullptr,
-		    std::chrono::microseconds spin_budget = std::chrono::microseconds::zero());
+		explicit SerialExecutor(
+		    CpuThreadPool* resume_pool = nullptr, std::chrono::microseconds spin_budget = std::chrono::microseconds::zero());
 		~SerialExecutor();
 
 		SerialExecutor(const SerialExecutor&) = delete;
@@ -183,7 +182,7 @@ namespace prism
 	class AsyncRuntime
 	{
 	public:
-		explicit AsyncRuntime(CpuThreadPool& cpu_pool, AsyncRuntimeOptions options = {});
+		explicit AsyncRuntime(CpuThreadPool& cpu_pool, AsyncRuntimeOptions options = { });
 
 		AsyncRuntime(const AsyncRuntime&) = delete;
 		AsyncRuntime& operator=(const AsyncRuntime&) = delete;

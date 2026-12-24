@@ -67,4 +67,3 @@ namespace prism
 } // namespace prism
 
 #endif // PRISM_FILENAME_H_
-

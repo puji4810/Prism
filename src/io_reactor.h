@@ -95,9 +95,7 @@ namespace prism
 		};
 
 		explicit IoDispatcher(BlockingExecutor& blocking_executor, unsigned entries = 256);
-		IoDispatcher(BlockingExecutor& blocking_executor,
-		    IoCapability capability,
-		    TestReactor reactor);
+		IoDispatcher(BlockingExecutor& blocking_executor, IoCapability capability, TestReactor reactor);
 		~IoDispatcher();
 
 		IoDispatcher(const IoDispatcher&) = delete;
@@ -107,17 +105,9 @@ namespace prism
 
 		bool HasReactor() const noexcept;
 
-		void SubmitRead(int fd,
-		    void* buf,
-		    unsigned nbytes,
-		    off_t offset,
-		    uint64_t user_data,
-		    std::move_only_function<void(uint64_t, int)> completion);
-		void SubmitWrite(int fd,
-		    const void* buf,
-		    unsigned nbytes,
-		    off_t offset,
-		    uint64_t user_data,
+		void SubmitRead(
+		    int fd, void* buf, unsigned nbytes, off_t offset, uint64_t user_data, std::move_only_function<void(uint64_t, int)> completion);
+		void SubmitWrite(int fd, const void* buf, unsigned nbytes, off_t offset, uint64_t user_data,
 		    std::move_only_function<void(uint64_t, int)> completion);
 		void SubmitFsync(int fd, uint64_t user_data, std::move_only_function<void(uint64_t, int)> completion);
 
@@ -137,25 +127,12 @@ namespace prism
 		};
 
 		void RecordFallback() const noexcept;
-		void SubmitBlockingRead(int fd,
-		    void* buf,
-		    unsigned nbytes,
-		    off_t offset,
-		    uint64_t user_data,
-		    std::move_only_function<void(uint64_t, int)> completion);
-		void SubmitBlockingWrite(int fd,
-		    const void* buf,
-		    unsigned nbytes,
-		    off_t offset,
-		    uint64_t user_data,
+		void SubmitBlockingRead(
+		    int fd, void* buf, unsigned nbytes, off_t offset, uint64_t user_data, std::move_only_function<void(uint64_t, int)> completion);
+		void SubmitBlockingWrite(int fd, const void* buf, unsigned nbytes, off_t offset, uint64_t user_data,
 		    std::move_only_function<void(uint64_t, int)> completion);
 		void SubmitBlockingFsync(int fd, uint64_t user_data, std::move_only_function<void(uint64_t, int)> completion);
-		void SubmitRequest(Operation operation,
-		    int fd,
-		    const void* buf,
-		    unsigned nbytes,
-		    off_t offset,
-		    uint64_t user_data,
+		void SubmitRequest(Operation operation, int fd, const void* buf, unsigned nbytes, off_t offset, uint64_t user_data,
 		    std::move_only_function<void(uint64_t, int)> completion);
 		bool ReactorIsValid() const noexcept;
 		bool ReactorSubmitRead(int fd, void* buf, unsigned nbytes, off_t offset, uint64_t user_data);

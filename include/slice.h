@@ -42,7 +42,7 @@ namespace prism
 		}
 
 		friend bool operator==(const Slice& x, const Slice& y);
-		
+
 		void clear() { data_ = std::span<const char>(); }
 
 		void remove_prefix(size_t n)
@@ -65,9 +65,12 @@ namespace prism
 		{
 			const size_t min_len = (data_.size() < b.data_.size()) ? data_.size() : b.data_.size();
 			int r = std::memcmp(data_.data(), b.data(), min_len);
-			if (r == 0) {
-				if (data_.size() < b.data_.size()) r = -1;
-				else if (data_.size() > b.data_.size()) r = +1;
+			if (r == 0)
+			{
+				if (data_.size() < b.data_.size())
+					r = -1;
+				else if (data_.size() > b.data_.size())
+					r = +1;
 			}
 			return r;
 		}

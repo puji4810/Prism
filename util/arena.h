@@ -23,7 +23,7 @@ namespace prism
 	private:
 		char* AllocateNewBlock(size_t block_bytes);
 		char* AllocateFallback(size_t bytes);
-		
+
 		char* alloc_ptr_;
 		size_t alloc_bytes_remaining_;
 		std::vector<char*> blocks_;

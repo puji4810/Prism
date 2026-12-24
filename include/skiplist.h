@@ -78,17 +78,17 @@ namespace prism
 			using pointer = const Key*;
 			using reference = const Key&;
 
-		iterator()
-		    : node_(nullptr)
-		    , list_(nullptr)
-		{
-		}
-		
-		iterator(const SkipList* list, Node* n)
-		    : node_(n)
-		    , list_(list)
-		{
-		}
+			iterator()
+			    : node_(nullptr)
+			    , list_(nullptr)
+			{
+			}
+
+			iterator(const SkipList* list, Node* n)
+			    : node_(n)
+			    , list_(list)
+			{
+			}
 
 			reference operator*() const
 			{
@@ -112,25 +112,25 @@ namespace prism
 
 			iterator& operator--();
 
-		bool operator==(const iterator& other) const { return node_ == other.node_; }
-		bool operator!=(const iterator& other) const { return node_ != other.node_; }
+			bool operator==(const iterator& other) const { return node_ == other.node_; }
+			bool operator!=(const iterator& other) const { return node_ != other.node_; }
+
+		private:
+			Node* node_;
+			const SkipList* list_;
+		};
+
+		using const_iterator = iterator;
+		using reverse_iterator = std::reverse_iterator<iterator>;
+
+		iterator begin() const { return iterator(this, head_->Next(0)); }
+		iterator end() const { return iterator(this, nullptr); }
+		reverse_iterator rbegin() const { return reverse_iterator(end()); }
+		reverse_iterator rend() const { return reverse_iterator(begin()); }
 
 	private:
-		Node* node_;
-		const SkipList* list_;
-	};
-
-	using const_iterator = iterator;
-	using reverse_iterator = std::reverse_iterator<iterator>;
-	
-	iterator begin() const { return iterator(this, head_->Next(0)); }
-	iterator end() const { return iterator(this, nullptr); }
-	reverse_iterator rbegin() const { return reverse_iterator(end()); }
-	reverse_iterator rend() const { return reverse_iterator(begin()); }
-
-private:
 		Comparator const compare_;
-		Arena* const arena_;  // Arena used for allocations of nodes
+		Arena* const arena_; // Arena used for allocations of nodes
 		Node* const head_;
 		static const int kMaxHeight = 12;
 		std::atomic<int> max_height_; // Used by Insert()
@@ -150,9 +150,9 @@ private:
 		Node* GetLastNode() const;
 		// Return true if key is greater than the node's key.
 		bool KeyIsAfterNode(const Key& key, Node* n) const;
-	// Return a random height for a new node.
-	int RandomHeight();
-};
+		// Return a random height for a new node.
+		int RandomHeight();
+	};
 
 	template <typename Key, class Comparator>
 	inline SkipList<Key, Comparator>::Iterator::Iterator(const SkipList* list)
@@ -275,7 +275,7 @@ private:
 	SkipList<Key, Comparator>::SkipList(Comparator cmp, Arena* arena)
 	    : compare_(cmp)
 	    , arena_(arena)
-	    , head_(NewNode(Key{}, kMaxHeight))
+	    , head_(NewNode(Key{ }, kMaxHeight))
 	    , max_height_(1)
 	    , rnd_(0xdeadbeef)
 	{
@@ -288,8 +288,7 @@ private:
 	template <typename Key, class Comparator>
 	typename SkipList<Key, Comparator>::Node* SkipList<Key, Comparator>::NewNode(const Key& key, int height)
 	{
-		char* const node_memory = arena_->AllocateAligned(
-		    sizeof(Node) + sizeof(std::atomic<Node*>) * (height - 1));
+		char* const node_memory = arena_->AllocateAligned(sizeof(Node) + sizeof(std::atomic<Node*>) * (height - 1));
 		return new (node_memory) Node(key);
 	}
 

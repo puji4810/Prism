@@ -27,7 +27,7 @@ SortIncludes: false
 SpaceBeforeCpp11BracedList: false
 SpaceBeforeInheritanceColon: false
 SpaceInEmptyBlock: false
-UseCRLF: true
+UseCRLF: false
 UseTab: ForIndentation
 IndentWidth: 4
 TabWidth: 4

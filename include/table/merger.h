@@ -13,4 +13,3 @@ namespace prism
 }
 
 #endif // PRISM_MERGER_H_
-

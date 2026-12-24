@@ -56,7 +56,11 @@ namespace prism
 
 		private:
 			friend class OperationScope;
-			Guard(OperationScope& scope, Slot& slot) : scope_(&scope), slot_(&slot) {}
+			Guard(OperationScope& scope, Slot& slot)
+			    : scope_(&scope)
+			    , slot_(&slot)
+			{
+			}
 			OperationScope* scope_ = nullptr;
 			Slot* slot_ = nullptr;
 		};
@@ -71,13 +75,10 @@ namespace prism
 				if (slot.state.compare_exchange_weak(state, state + 1, std::memory_order_acq_rel, std::memory_order_relaxed))
 					return Guard(*this, slot);
 			}
-			return {};
+			return { };
 		}
 
-		bool Idle(std::size_t index) const noexcept
-		{
-			return (slots_[index].state.load(std::memory_order_acquire) & ~kClosed) == 0;
-		}
+		bool Idle(std::size_t index) const noexcept { return (slots_[index].state.load(std::memory_order_acquire) & ~kClosed) == 0; }
 
 		// The owner elects one closer. An extra reference keeps the scope alive
 		// until the scan itself finishes, including when the last slot is idle.

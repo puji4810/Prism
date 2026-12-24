@@ -452,10 +452,7 @@ namespace prism
 		// Captures current thread context for SubmitIn().
 		// Returns a valid Context only if called from a worker thread of THIS scheduler instance.
 		// Returns an invalid Context if called from any other thread (including workers of other schedulers).
-		Context CaptureContext() const noexcept
-		{
-			return current_scheduler_ == this ? Context(this, current_worker_index_) : Context{};
-		}
+		Context CaptureContext() const noexcept { return current_scheduler_ == this ? Context(this, current_worker_index_) : Context{ }; }
 		static CpuThreadPool* Current() noexcept { return current_scheduler_; }
 
 		// A job shares its budget across nested awaits. Sample pressure only

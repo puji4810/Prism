@@ -104,10 +104,8 @@ namespace prism
 		Status Put(const Slice& key, const Slice& value) { return Put(WriteOptions(), key, value); }
 		Result<std::string> Get(const ReadOptions& options, const Slice& key);
 		Result<std::string> Get(const Slice& key) { return Get(ReadOptions(), key); }
-		void GetAsyncCallback(AsyncRuntime& runtime,
-		    ReadOptions options,
-		    const Slice& key,
-		    std::move_only_function<void(Result<std::string>)> completion);
+		void GetAsyncCallback(
+		    AsyncRuntime& runtime, ReadOptions options, const Slice& key, std::move_only_function<void(Result<std::string>)> completion);
 		Status Delete(const WriteOptions& options, const Slice& key);
 		Status Delete(const Slice& key) { return Delete(WriteOptions(), key); }
 		Status Write(const WriteOptions& options, WriteBatch batch);
@@ -226,15 +224,28 @@ namespace prism
 		class LogFileGuard;
 
 		AsyncWriteOp WriteAsync(const WriteOptions& options, WriteBatch batch);
-		AsyncWriteOp WriteAsync(
-		    const WriteOptions& options, WriteBatch batch, void* keep_alive, void (*release_keep_alive)(void*));
-		enum class WriteAttempt { Initial, AfterDelay, Rotate };
-		enum class WriteRoom { Ready, Slowdown, Pace, Immutable, Level0, PreparingLog, Rotate };
+		AsyncWriteOp WriteAsync(const WriteOptions& options, WriteBatch batch, void* keep_alive, void (*release_keep_alive)(void*));
+		enum class WriteAttempt
+		{
+			Initial,
+			AfterDelay,
+			Rotate
+		};
+		enum class WriteRoom
+		{
+			Ready,
+			Slowdown,
+			Pace,
+			Immutable,
+			Level0,
+			PreparingLog,
+			Rotate
+		};
 		// nullopt transfers the selected group to a single deferred retry.
 		std::optional<Status> PlanWriteGroupForCoordinator(
 		    std::vector<WriteRequestState*>& requests, WriteBatch* merged, WritePlan* plan, WriteAttempt attempt);
-		void DeferWriteLocked(std::vector<WriteRequestState*> group, WriteRoom reason, WriteAttempt attempt,
-		    std::chrono::microseconds delay = {});
+		void DeferWriteLocked(
+		    std::vector<WriteRequestState*> group, WriteRoom reason, WriteAttempt attempt, std::chrono::microseconds delay = { });
 		void StartWritePlanForCoordinator(const WritePlan& plan, std::function<void(Status)> completion);
 		Status CommitWriteGroupForCoordinator(const WritePlan& plan);
 		void RecordWriteFailureForCoordinator(const Status& status);

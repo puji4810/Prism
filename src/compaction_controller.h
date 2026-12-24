@@ -10,7 +10,10 @@ namespace prism
 	class CompactionController
 	{
 	public:
-		explicit CompactionController(DBImpl& db) : db_(&db) {}
+		explicit CompactionController(DBImpl& db)
+		    : db_(&db)
+		{
+		}
 		~CompactionController() = default;
 
 		CompactionController(const CompactionController&) = delete;
@@ -25,7 +28,12 @@ namespace prism
 		StopToken GetStopToken() const { return stop_source_.Token(); }
 
 	private:
-		enum class Lane { Shared, Flush, Merge };
+		enum class Lane
+		{
+			Shared,
+			Flush,
+			Merge
+		};
 		void SubmitLocked(Lane lane);
 
 		DBImpl* db_;

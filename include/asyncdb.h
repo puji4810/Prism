@@ -101,11 +101,14 @@ namespace prism
 			Status await_resume() { return std::move(result); }
 		};
 
-		Awaiter operator co_await() && noexcept { return { std::move(db_), {}, Continuation(target_) }; }
+		Awaiter operator co_await() && noexcept { return { std::move(db_), { }, Continuation(target_) }; }
 
 	private:
 		friend class AsyncDB;
-		explicit AsyncCloseOp(std::shared_ptr<DBImpl> db) : db_(std::move(db)) {}
+		explicit AsyncCloseOp(std::shared_ptr<DBImpl> db)
+		    : db_(std::move(db))
+		{
+		}
 		std::shared_ptr<DBImpl> db_;
 		ResumeTarget target_;
 	};

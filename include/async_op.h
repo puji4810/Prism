@@ -124,7 +124,9 @@ namespace prism
 			CpuThreadPool* fallback = nullptr;
 			KeepAlive keep_alive;
 			Work work;
-			struct Empty {};
+			struct Empty
+			{
+			};
 			[[no_unique_address]] std::conditional_t<std::is_void_v<T>, Empty, std::optional<T>> value;
 			std::exception_ptr exception;
 			Continuation continuation;

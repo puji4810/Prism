@@ -115,11 +115,11 @@ namespace prism
 
 		// Scheduler-aware counters. Updates are compiled only with
 		// PRISM_RUNTIME_METRICS so the default scheduler hot path is uninstrumented.
-		std::atomic<uint64_t> foreground_fastpath_submits{ 0 };   // ordinary Submit calls routed to workers
-		std::atomic<uint64_t> steal_attempts{ 0 };                // TrySteal() invocations
-		std::atomic<uint64_t> steal_successes{ 0 };               // TrySteal() that moved jobs
-		std::atomic<uint64_t> worker_local_jobs_completed{ 0 };   // jobs completed from own queue
-		std::atomic<uint64_t> stolen_jobs_completed{ 0 };         // jobs completed after being stolen
+		std::atomic<uint64_t> foreground_fastpath_submits{ 0 }; // ordinary Submit calls routed to workers
+		std::atomic<uint64_t> steal_attempts{ 0 }; // TrySteal() invocations
+		std::atomic<uint64_t> steal_successes{ 0 }; // TrySteal() that moved jobs
+		std::atomic<uint64_t> worker_local_jobs_completed{ 0 }; // jobs completed from own queue
+		std::atomic<uint64_t> stolen_jobs_completed{ 0 }; // jobs completed after being stolen
 
 		void Reset() noexcept;
 

@@ -17,12 +17,22 @@ namespace prism
 	{
 	public:
 		ResumeTarget() = default;
-		ResumeTarget(CpuThreadPool& pool) noexcept : pool_(&pool) {}
-		ResumeTarget(ExecutorRef executor) noexcept : custom_(executor) { assert(executor.submit); }
+		ResumeTarget(CpuThreadPool& pool) noexcept
+		    : pool_(&pool)
+		{
+		}
+		ResumeTarget(ExecutorRef executor) noexcept
+		    : custom_(executor)
+		{
+			assert(executor.submit);
+		}
 
 		template <typename Executor>
 		    requires(!std::is_same_v<Executor, ResumeTarget> && requires(Executor& e, InlineJob job) { e.Submit(std::move(job)); })
-		ResumeTarget(Executor& executor) noexcept : custom_(executor) {}
+		ResumeTarget(Executor& executor) noexcept
+		    : custom_(executor)
+		{
+		}
 
 	private:
 		friend class Continuation;
@@ -37,7 +47,10 @@ namespace prism
 	{
 	public:
 		Continuation() = default;
-		explicit Continuation(ResumeTarget target) noexcept : target_(target) {}
+		explicit Continuation(ResumeTarget target) noexcept
+		    : target_(target)
+		{
+		}
 		void Bind(ResumeTarget target) noexcept { target_ = target; }
 
 		void Start(std::coroutine_handle<> handle, CpuThreadPool* fallback = nullptr, bool allow_caller_inline = false) noexcept
@@ -125,7 +138,12 @@ namespace prism
 		}
 
 		static inline thread_local std::size_t resume_depth_ = 0;
-		enum class Phase { kStarting, kSuspended, kCompleted };
+		enum class Phase
+		{
+			kStarting,
+			kSuspended,
+			kCompleted
+		};
 		ResumeTarget target_;
 		CpuThreadPool::Context context_;
 		std::coroutine_handle<> handle_;

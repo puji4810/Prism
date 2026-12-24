@@ -93,8 +93,8 @@ namespace prism
 	using AsyncBlockReadCallback = std::move_only_function<void(Result<BlockContents>)>;
 	void ReadBlockAsyncCallback(
 	    const AsyncRandomAccessFile& file, const ReadOptions& options, const BlockHandle& handle, AsyncBlockReadCallback completion);
-	void ReadBlockAsyncCallback(
-	    AsyncRuntime& runtime, RandomAccessFile& file, const ReadOptions& options, const BlockHandle& handle, AsyncBlockReadCallback completion);
+	void ReadBlockAsyncCallback(AsyncRuntime& runtime, RandomAccessFile& file, const ReadOptions& options, const BlockHandle& handle,
+	    AsyncBlockReadCallback completion);
 
 	class AsyncBlockReadOp
 	{

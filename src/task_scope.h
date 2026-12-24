@@ -127,7 +127,7 @@ namespace prism
 	public:
 		using ApplyFn = std::function<void(T)>;
 
-		OperationState(StopToken token, Quarantine& quarantine, ApplyFn apply = {})
+		OperationState(StopToken token, Quarantine& quarantine, ApplyFn apply = { })
 		    : token_(std::move(token))
 		    , quarantine_(&quarantine)
 		    , apply_(std::move(apply))
@@ -273,7 +273,7 @@ namespace prism
 	public:
 		using ApplyFn = std::function<void()>;
 
-		OperationState(StopToken token, Quarantine& quarantine, ApplyFn apply = {})
+		OperationState(StopToken token, Quarantine& quarantine, ApplyFn apply = { })
 		    : token_(std::move(token))
 		    , quarantine_(&quarantine)
 		    , apply_(std::move(apply))
@@ -416,7 +416,7 @@ namespace prism
 		template <typename Executor>
 		    requires(!std::is_same_v<std::decay_t<Executor>, ExecutorRef>)
 		explicit TaskScope(Executor& executor)
-		    : TaskScope(executor, StopToken{})
+		    : TaskScope(executor, StopToken{ })
 		{
 		}
 		template <typename Executor>
@@ -449,13 +449,16 @@ namespace prism
 		class JoinAwaiter
 		{
 		public:
-			explicit JoinAwaiter(TaskScope& scope) noexcept : scope_(scope) {}
+			explicit JoinAwaiter(TaskScope& scope) noexcept
+			    : scope_(scope)
+			{
+			}
 			JoinAwaiter(const JoinAwaiter&) = delete;
 			JoinAwaiter& operator=(const JoinAwaiter&) = delete;
 
 			bool await_ready() const noexcept;
 			void await_suspend(std::coroutine_handle<> handle);
-			void await_resume() const noexcept {}
+			void await_resume() const noexcept { }
 
 		private:
 			TaskScope& scope_;
@@ -504,8 +507,7 @@ namespace prism
 		auto SubmitOperation(Work&& work, Apply&& apply)
 		{
 			using Result = detail::InvokeResult<Work>;
-			auto state = std::make_shared<OperationState<Result>>(
-			    GetStopToken(), *quarantine_, std::forward<Apply>(apply));
+			auto state = std::make_shared<OperationState<Result>>(GetStopToken(), *quarantine_, std::forward<Apply>(apply));
 
 			StopToken token = GetStopToken();
 			SubmitChild([this, token = std::move(token), state, work = std::forward<Work>(work)]() mutable {

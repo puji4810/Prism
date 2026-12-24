@@ -53,7 +53,7 @@ namespace prism
 		inline void Header::DecodeFrom(const char* in)
 		{
 			// Header h;
-			
+
 			checksum = static_cast<uint32_t>(static_cast<unsigned char>(in[0]))
 			    | (static_cast<uint32_t>(static_cast<unsigned char>(in[1])) << 8)
 			    | (static_cast<uint32_t>(static_cast<unsigned char>(in[2])) << 16)

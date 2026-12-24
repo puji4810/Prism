@@ -43,7 +43,8 @@ namespace prism
 		struct Awaiter;
 
 		AsyncWriteOp(WriteCoordinator& coordinator, WriteOptions options, WriteBatch batch);
-		AsyncWriteOp(WriteCoordinator& coordinator, void* keep_alive, void (*release_keep_alive)(void*), WriteOptions options, WriteBatch batch);
+		AsyncWriteOp(
+		    WriteCoordinator& coordinator, void* keep_alive, void (*release_keep_alive)(void*), WriteOptions options, WriteBatch batch);
 		~AsyncWriteOp();
 
 		AsyncWriteOp(const AsyncWriteOp&) = delete;

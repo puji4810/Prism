@@ -20,10 +20,7 @@ namespace prism::bench
 		}
 
 		int SleepCalls() const { return sleep_calls_.load(std::memory_order_acquire); }
-		void Reset()
-		{
-			sleep_calls_.store(0, std::memory_order_release);
-		}
+		void Reset() { sleep_calls_.store(0, std::memory_order_release); }
 
 		void SleepForMicroseconds(int micros) override
 		{

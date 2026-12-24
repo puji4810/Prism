@@ -21,7 +21,7 @@ namespace prism::tests
 			std::exception_ptr exception;
 
 			Task get_return_object() { return Task(std::coroutine_handle<promise_type>::from_promise(*this)); }
-			std::suspend_never initial_suspend() noexcept { return {}; }
+			std::suspend_never initial_suspend() noexcept { return { }; }
 			auto final_suspend() noexcept
 			{
 				struct Awaiter
@@ -29,7 +29,7 @@ namespace prism::tests
 					promise_type* promise;
 					bool await_ready() noexcept { return false; }
 					void await_suspend(std::coroutine_handle<>) noexcept { promise->done.release(); }
-					void await_resume() noexcept {}
+					void await_resume() noexcept { }
 				};
 				return Awaiter{ this };
 			}
@@ -45,7 +45,7 @@ namespace prism::tests
 		Task(Task&& rhs) noexcept
 		    : handle_(rhs.handle_)
 		{
-			rhs.handle_ = {};
+			rhs.handle_ = { };
 		}
 
 		Task& operator=(Task&& rhs) noexcept
@@ -59,7 +59,7 @@ namespace prism::tests
 				handle_.destroy();
 			}
 			handle_ = rhs.handle_;
-			rhs.handle_ = {};
+			rhs.handle_ = { };
 			return *this;
 		}
 
@@ -112,7 +112,7 @@ namespace prism::tests
 			std::exception_ptr exception;
 
 			Task get_return_object() { return Task(std::coroutine_handle<promise_type>::from_promise(*this)); }
-			std::suspend_never initial_suspend() noexcept { return {}; }
+			std::suspend_never initial_suspend() noexcept { return { }; }
 			auto final_suspend() noexcept
 			{
 				struct Awaiter
@@ -120,12 +120,12 @@ namespace prism::tests
 					promise_type* promise;
 					bool await_ready() noexcept { return false; }
 					void await_suspend(std::coroutine_handle<>) noexcept { promise->done.release(); }
-					void await_resume() noexcept {}
+					void await_resume() noexcept { }
 				};
 				return Awaiter{ this };
 			}
 			void unhandled_exception() { exception = std::current_exception(); }
-			void return_void() {}
+			void return_void() { }
 		};
 
 		explicit Task(std::coroutine_handle<promise_type> handle)
@@ -136,7 +136,7 @@ namespace prism::tests
 		Task(Task&& rhs) noexcept
 		    : handle_(rhs.handle_)
 		{
-			rhs.handle_ = {};
+			rhs.handle_ = { };
 		}
 
 		Task& operator=(Task&& rhs) noexcept
@@ -150,7 +150,7 @@ namespace prism::tests
 				handle_.destroy();
 			}
 			handle_ = rhs.handle_;
-			rhs.handle_ = {};
+			rhs.handle_ = { };
 			return *this;
 		}
 

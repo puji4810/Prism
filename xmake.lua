@@ -17,6 +17,7 @@ if has_config("runtime_metrics") then
 end
 
 local common_files = {"src/*.cpp", "util/*.cpp", "include/table/*.cpp"}
+local common_headers = {"include/**.h", "src/*.h", "util/*.h", "tests/*.h", "benchmark/*.h"}
 local generated_configdir = "$(builddir)/generated"
 local common_includedirs = {generated_configdir, "include", "src", "util"}
 
@@ -53,6 +54,7 @@ includes("benchmark/xmake.lua")
 target("prism")
     set_kind("binary")
     add_files(common_files)
+    add_headerfiles(common_headers)
     add_files("tests/main.cpp")
     add_includedirs(common_includedirs)
     add_packages("crc32c")

@@ -90,16 +90,11 @@ namespace prism
 		using AsyncGetCallback = std::move_only_function<void(Status)>;
 		// Only a disengaged result requires a physical block read.
 		std::optional<Status> ProbeBlock(const Slice& key, void* arg, HandleResult handle_result, BlockHandle& handle);
-		Status SeekLoadedBlock(const BlockContents& contents, const BlockHandle& handle, bool fill_cache,
-		    const Slice& key, void* arg, HandleResult handle_result);
+		Status SeekLoadedBlock(const BlockContents& contents, const BlockHandle& handle, bool fill_cache, const Slice& key, void* arg,
+		    HandleResult handle_result);
 		Status InternalGet(const ReadOptions& options, const Slice& key, void* arg, HandleResult handle_result);
-		void InternalGetAsyncCallback(AsyncRuntime& runtime,
-		    RandomAccessFile& file,
-		    ReadOptions options,
-		    std::string key,
-		    void* arg,
-		    HandleResult handle_result,
-		    AsyncGetCallback completion);
+		void InternalGetAsyncCallback(AsyncRuntime& runtime, RandomAccessFile& file, ReadOptions options, std::string key, void* arg,
+		    HandleResult handle_result, AsyncGetCallback completion);
 		void ReadMeta(const Footer& footer);
 		void ReadFilter(const Slice& filter_handle_value);
 

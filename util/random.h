@@ -11,16 +11,20 @@ namespace prism
 		uint32_t seed_;
 
 	public:
-		explicit Random(uint32_t seed): seed_(seed & 0x7fffffffu) {
-			if (seed_ == 0 || seed_ == 2147483647L) {
+		explicit Random(uint32_t seed)
+		    : seed_(seed & 0x7fffffffu)
+		{
+			if (seed_ == 0 || seed_ == 2147483647L)
+			{
 				seed_ = 1;
 			}
 		}
-		
-		uint32_t Next() {
+
+		uint32_t Next()
+		{
 			static const uint32_t M = 2147483647L; // 2^31-1
 			static const uint64_t A = 16807; // bits 14, 8, 7, 5, 2, 1, 0
-            // Make sure that every number in [1,M-1] is equally likely
+			// Make sure that every number in [1,M-1] is equally likely
 			uint64_t product = seed_ * A;
 
 			// https://stackoverflow.com/questions/50107788/random-number-generator-in-c-for-skiplist
@@ -38,7 +42,8 @@ namespace prism
 			// The first reduction may overflow by 1 bit, so we may need to
 			// repeat. mod == M is not possible; using > allows the faster
 			// sign-bit-based test.
-			if (seed_ > M) {
+			if (seed_ > M)
+			{
 				seed_ -= M;
 			}
 			return seed_;
@@ -51,7 +56,7 @@ namespace prism
 		// Randomly returns true ~"1/n" of the time, and false otherwise.
 		// REQUIRES: n > 0
 		bool OneIn(int n) { return (Next() % n) == 0; }
-		
+
 		// Skewed: pick "base" uniformly from range [0,max_log] and then
 		// return "base" random bits.  The effect is to pick a number in the
 		// range [0,2^max_log-1] with exponential bias towards smaller numbers.

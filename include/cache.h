@@ -20,7 +20,7 @@ namespace prism
 		Cache& operator=(const Cache&) = delete;
 		Cache(Cache&&) = delete;
 		Cache& operator=(Cache&&) = delete;
-		
+
 		virtual ~Cache();
 
 		struct Handle
@@ -72,7 +72,7 @@ namespace prism
 		// Default implementation of Prune() does nothing.  Subclasses are strongly
 		// encouraged to override the default implementation.  A future release of
 		// leveldb may change Prune() to a pure abstract method.
-		virtual void Prune() {}
+		virtual void Prune() { }
 
 		// Return an estimate of the combined charges of all elements stored in the
 		// cache.
