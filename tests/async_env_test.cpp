@@ -458,3 +458,33 @@ TEST_F(AsyncEnvTest, FileOperationsUseDefaultReadLane)
 	}();
 	read_task.SyncWait();
 }
+
+TEST_F(AsyncEnvTest, FileContinuationsRespectBindingEvenForEmptyReads)
+{
+	CpuThreadPool cpu(2), client(2);
+	AsyncRuntime runtime(cpu);
+	AsyncEnv env(runtime, env_);
+	auto run = [&](std::string path) -> Task<Status> {
+		auto file = co_await env.NewWritableFileAsync(path);
+		if (!file)
+			co_return file.error();
+		EXPECT_EQ(CpuThreadPool::Current(), &cpu);
+		EXPECT_TRUE((co_await file->AppendAsync("data").ResumeOn(client)).ok());
+		EXPECT_EQ(CpuThreadPool::Current(), &client);
+		EXPECT_TRUE((co_await file->CloseAsync()).ok());
+		EXPECT_EQ(CpuThreadPool::Current(), &client);
+		auto reader = co_await env.NewRandomAccessFileAsync(path);
+		if (!reader)
+			co_return reader.error();
+		auto empty = co_await reader->ReadAtStringAsync(0, 0).ResumeOn(cpu);
+		EXPECT_TRUE(empty && empty->empty());
+		EXPECT_EQ(CpuThreadPool::Current(), &cpu);
+		std::array<std::byte, 4> data{ };
+		auto count = co_await reader->ReadAtAsync(0, data).ResumeOn(client);
+		EXPECT_TRUE(count && *count == data.size());
+		EXPECT_EQ(CpuThreadPool::Current(), &client);
+		co_return Status::OK();
+	};
+	auto result = run(TestFile("bound")).SyncWait();
+	EXPECT_TRUE(result.ok()) << result.ToString();
+}

@@ -1,90 +1,27 @@
 #ifndef PRISM_ASYNC_OP_H
 #define PRISM_ASYNC_OP_H
 
-#include "scheduler.h"
+#include "continuation.h"
 
 #ifdef PRISM_RUNTIME_METRICS
 #include "runtime_metrics.h"
+#include <chrono>
 #endif
 
-#include <atomic>
-#include <coroutine>
 #include <exception>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <type_traits>
 #include <utility>
 
 namespace prism
 {
-	// AsyncOp<T>: A C++20 coroutine awaitable that bridges synchronous work with asynchronous execution.
-	//
-	// Design Philosophy:
-	// - This is NOT a coroutine function (no co_await/co_return), so it creates ZERO coroutine frames.
-	// - It returns an awaitable object that can be co_await'ed by user-defined Task/coroutines.
-	// - Decouples Prism's async API from any specific Task implementation (users can use their own).
-	//
-	// Usage Pattern:
-	//   AsyncOp<Result<std::string>> GetAsync(...) {
-	//       return AsyncOp<Result<std::string>>(scheduler_, [this, key] {
-	//           return db_->Get(...);  // Synchronous work executed in thread pool
-	//       });
-	//   }
-	//
-	//   // User coroutine:
-	//   Task<void> UserCode() {
-	//       auto result = co_await GetAsync(...);  // Suspends until work completes
-	//   }
-	//
-	// Lifecycle:
-	// 1. Construction: Captures scheduler and work lambda in shared State.
-	//    Precondition: scheduler must remain valid until the operation completes.
-	// 2. co_await: Triggers operator co_await(), returns Awaiter.
-	//    AsyncOp object itself is temporary; its State is managed by Awaiter.
-	// 3. Suspension: Awaiter::await_suspend() submits work to thread pool.
-	//    Precondition: The awaiting coroutine must remain alive until resumption.
-	// 4. Execution: Work runs on background thread, stores result in State.
-	// 5. Resumption: Thread pool resumes coroutine, Awaiter::await_resume() returns result.
-	//
-	// Suspend/Resume Handshake (race safety):
-	// There is a classic race between the worker completing and the coroutine suspending:
-	//
-	//   Thread A (coroutine): enters await_suspend(), submits work, then sets state to kSuspended.
-	//   Thread B (worker):    completes work, then attempts to resume the coroutine.
-	//
-	// If Thread B runs to completion BEFORE Thread A transitions state to kSuspended,
-	// calling handle.resume() before the coroutine is actually suspended is UB.
-	//
-	// Protocol (atomic state machine, three states):
-	//   kSuspending → either kCompleted (worker wins) or kSuspended (coroutine wins)
-	//
-	//   await_suspend():
-	//     1. Submit work.
-	//     2. Try CAS: kSuspending → kSuspended.
-	//        - If success: coroutine is now fully suspended; worker will call resume() later. Return true.
-	//        - If fail (state is already kCompleted): worker finished first; do NOT suspend. Return false.
-	//
-	//   Worker lambda:
-	//     1. Execute work (store result/exception).
-	//     2. Try CAS: kSuspending → kCompleted.
-	//        - If success: coroutine is not yet suspended; await_suspend will return false. Do NOT resume.
-	//        - If fail (state is kSuspended): coroutine is suspended; call handle.resume().
-	//
-	// This guarantees:
-	//   - Exactly-once resume (either CAS succeeds; the other path handles the "other won" case).
-	//   - No resume-before-suspend (worker only resumes if coroutine has already transitioned to kSuspended).
-	//   - No lost wakeup (if worker finishes first, await_suspend returns false and coroutine continues immediately).
-	//
-	// Thread Safety:
-	// - State is owned by the awaiter in the awaiting coroutine frame; the submitted
-	//   worker captures a raw pointer and must complete before await_resume destroys it.
-	// - Work execution and result storage happen on thread pool threads
-	// - Coroutine resumption happens inline on the worker that completed the operation.
-	//   This avoids bouncing hot-path continuations through the same executor queue.
+	// Lazy, single-use work. The work executor and continuation target are
+	// independent. Keep both executors and the awaiting frame alive until resume.
 	template <typename T>
 	class AsyncOp
 	{
-	private:
 		struct State;
 
 	public:
@@ -95,78 +32,69 @@ namespace prism
 		AsyncOp(Executor& executor, Work work)
 		    : state_(std::make_unique<State>(ExecutorRef(executor), std::move(work)))
 		{
+			// Runtime lanes supply their CPU pool even when used directly.
+			if constexpr (requires { executor.DefaultResumePool(); })
+				state_->fallback = executor.DefaultResumePool();
+			else if constexpr (std::is_same_v<Executor, CpuThreadPool>)
+				state_->fallback = &executor;
 		}
 
 		template <typename Executor>
 		AsyncOp(Executor& executor, void* keep_alive, void (*release_keep_alive)(void*), Work work)
-		    : state_(std::make_unique<State>(ExecutorRef(executor), keep_alive, release_keep_alive, std::move(work)))
+		    : AsyncOp(executor, std::move(work))
 		{
+			state_->keep_alive.ptr = keep_alive;
+			state_->keep_alive.release = release_keep_alive;
+		}
+
+		AsyncOp ResumeOn(ResumeTarget target) && noexcept
+		{
+			state_->continuation.Bind(target);
+			return std::move(*this);
 		}
 
 		struct Awaiter
 		{
 			std::unique_ptr<State> state;
-
 			bool await_ready() const noexcept { return false; }
 
-			// Returns true to suspend the coroutine, or false if worker already finished.
-			// See class-level protocol comment for the full CAS handshake.
 			bool await_suspend(std::coroutine_handle<> handle) const
 			{
-				state->handle = handle;
+				auto* st = state.get();
+				st->continuation.Start(handle, st->fallback);
 #ifdef PRISM_RUNTIME_METRICS
-				state->suspend_time = std::chrono::steady_clock::now();
+				st->suspend_time = std::chrono::steady_clock::now();
 #endif
-
-				State* st = state.get();
-				auto job = [st] {
+				st->executor.Submit([st] {
 					try
 					{
-						st->value = st->work();
+						if constexpr (std::is_void_v<T>)
+							st->work();
+						else
+							st->value.emplace(st->work());
 					}
 					catch (...)
 					{
 						st->exception = std::current_exception();
 					}
 #ifdef PRISM_RUNTIME_METRICS
-					{
-						auto resume_time = std::chrono::steady_clock::now();
-						auto delay_us = static_cast<uint64_t>(
-						    std::chrono::duration_cast<std::chrono::microseconds>(resume_time - st->suspend_time).count());
-						auto& rm = RuntimeMetrics::Instance();
-						rm.continuation_delay_total_us.fetch_add(delay_us, std::memory_order_relaxed);
-						rm.continuation_count.fetch_add(1, std::memory_order_relaxed);
-					}
+					const auto elapsed = std::chrono::steady_clock::now() - st->suspend_time;
+					auto& metrics = RuntimeMetrics::Instance();
+					metrics.continuation_delay_total_us.fetch_add(
+					    std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count(), std::memory_order_relaxed);
+					metrics.continuation_count.fetch_add(1, std::memory_order_relaxed);
 #endif
-					auto expected = State::kSuspending;
-					if (st->status.compare_exchange_strong(
-					        expected, State::kCompleted, std::memory_order_acq_rel, std::memory_order_acquire))
-					{
-						return;
-					}
-					st->handle.resume();
-				};
-				state->executor.Submit(std::move(job));
-
-				// Coroutine tries to win the handshake: kSuspending → kSuspended.
-				auto expected = State::kSuspending;
-				if (state->status.compare_exchange_strong(
-				        expected, State::kSuspended, std::memory_order_acq_rel, std::memory_order_acquire))
-				{
-					// Won: worker has not finished; suspend and let worker resume us.
-					return true;
-				}
-				// Lost: worker already finished (kCompleted); skip suspension.
-				return false;
+					st->continuation.Complete();
+				});
+				return st->continuation.TrySuspend();
 			}
 
 			T await_resume() const
 			{
 				if (state->exception)
-				{
 					std::rethrow_exception(state->exception);
-				}
-				return std::move(*state->value);
+				if constexpr (!std::is_void_v<T>)
+					return std::move(*state->value);
 			}
 		};
 
@@ -175,28 +103,13 @@ namespace prism
 	private:
 		struct State
 		{
-			static constexpr int kSuspending = 0;
-			static constexpr int kCompleted = 1;
-			static constexpr int kSuspended = 2;
-
 			struct KeepAlive
 			{
-				KeepAlive() = default;
-				KeepAlive(void* ptr_arg, void (*release_arg)(void*))
-				    : ptr(ptr_arg)
-				    , release(release_arg)
-				{
-				}
-				KeepAlive(const KeepAlive&) = delete;
-				KeepAlive& operator=(const KeepAlive&) = delete;
 				~KeepAlive()
 				{
-					if (ptr != nullptr)
-					{
+					if (ptr)
 						release(ptr);
-					}
 				}
-
 				void* ptr = nullptr;
 				void (*release)(void*) = nullptr;
 			};
@@ -207,127 +120,14 @@ namespace prism
 			{
 			}
 
-			State(ExecutorRef exec, void* keep_alive_ptr, void (*release_keep_alive)(void*), Work w)
-			    : executor(exec)
-			    , keep_alive(keep_alive_ptr, release_keep_alive)
-			    , work(std::move(w))
-			{
-			}
-
 			ExecutorRef executor;
+			CpuThreadPool* fallback = nullptr;
 			KeepAlive keep_alive;
 			Work work;
-			std::optional<T> value;
+			struct Empty {};
+			[[no_unique_address]] std::conditional_t<std::is_void_v<T>, Empty, std::optional<T>> value;
 			std::exception_ptr exception;
-			std::coroutine_handle<> handle;
-			std::atomic<int> status{ kSuspending };
-#ifdef PRISM_RUNTIME_METRICS
-			std::chrono::steady_clock::time_point suspend_time;
-#endif
-		};
-
-		std::unique_ptr<State> state_;
-	};
-
-	// Specialization for AsyncOp<void>: Operations that don't return a value.
-	// Same design as AsyncOp<T> including the identical suspend/resume handshake.
-	template <>
-	class AsyncOp<void>
-	{
-	private:
-		struct State;
-
-	public:
-		using Work = std::move_only_function<void()>;
-
-		template <typename Executor>
-		AsyncOp(Executor& executor, Work work)
-		    : state_(std::make_unique<State>(ExecutorRef(executor), std::move(work)))
-		{
-		}
-
-		struct Awaiter
-		{
-			std::unique_ptr<State> state;
-
-			bool await_ready() const noexcept { return false; }
-
-			bool await_suspend(std::coroutine_handle<> handle) const
-			{
-				state->handle = handle;
-#ifdef PRISM_RUNTIME_METRICS
-				state->suspend_time = std::chrono::steady_clock::now();
-#endif
-				State* st = state.get();
-				auto job = [st] {
-					try
-					{
-						st->work();
-					}
-					catch (...)
-					{
-						st->exception = std::current_exception();
-					}
-#ifdef PRISM_RUNTIME_METRICS
-					{
-						auto resume_time = std::chrono::steady_clock::now();
-						auto delay_us = static_cast<uint64_t>(
-						    std::chrono::duration_cast<std::chrono::microseconds>(resume_time - st->suspend_time).count());
-						auto& rm = RuntimeMetrics::Instance();
-						rm.continuation_delay_total_us.fetch_add(delay_us, std::memory_order_relaxed);
-						rm.continuation_count.fetch_add(1, std::memory_order_relaxed);
-					}
-#endif
-					auto expected = State::kSuspending;
-					if (st->status.compare_exchange_strong(
-					        expected, State::kCompleted, std::memory_order_acq_rel, std::memory_order_acquire))
-					{
-						return;
-					}
-					st->handle.resume();
-				};
-				state->executor.Submit(std::move(job));
-
-				auto expected = State::kSuspending;
-				if (state->status.compare_exchange_strong(
-				        expected, State::kSuspended, std::memory_order_acq_rel, std::memory_order_acquire))
-				{
-					// Coroutine wins: suspend and wait for worker.
-					return true;
-				}
-				// Worker wins: already done; don't suspend.
-				return false;
-			}
-
-			void await_resume() const
-			{
-				if (state->exception)
-				{
-					std::rethrow_exception(state->exception);
-				}
-			}
-		};
-
-		Awaiter operator co_await() && noexcept { return Awaiter{ std::move(state_) }; }
-
-	private:
-		struct State
-		{
-			static constexpr int kSuspending = 0;
-			static constexpr int kCompleted = 1;
-			static constexpr int kSuspended = 2;
-
-			State(ExecutorRef exec, Work w)
-			    : executor(exec)
-			    , work(std::move(w))
-			{
-			}
-
-			ExecutorRef executor;
-			Work work;
-			std::exception_ptr exception;
-			std::coroutine_handle<> handle;
-			std::atomic<int> status{ kSuspending };
+			Continuation continuation;
 #ifdef PRISM_RUNTIME_METRICS
 			std::chrono::steady_clock::time_point suspend_time;
 #endif

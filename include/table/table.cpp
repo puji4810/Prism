@@ -257,8 +257,8 @@ namespace prism
 		return std::nullopt;
 	}
 
-	Status Table::SeekLoadedBlock(const BlockContents& contents, const BlockHandle& handle, bool fill_cache,
-	    const Slice& key, void* arg, HandleResult handle_result)
+	Status Table::SeekLoadedBlock(
+	    const BlockContents& contents, const BlockHandle& handle, bool fill_cache, const Slice& key, void* arg, HandleResult handle_result)
 	{
 		bool found = false;
 		auto* cache = rep_->options.block_cache;
@@ -300,8 +300,8 @@ namespace prism
 		}
 
 		ReadBlockAsyncCallback(runtime, file, options, handle,
-		    [this, handle, fill_cache = options.fill_cache, key = std::move(key), arg, handle_result,
-		        completion = std::move(completion)](Result<BlockContents> contents) mutable {
+		    [this, handle, fill_cache = options.fill_cache, key = std::move(key), arg, handle_result, completion = std::move(completion)](
+		        Result<BlockContents> contents) mutable {
 			    if (!contents)
 			    {
 				    completion(std::move(contents.error()));

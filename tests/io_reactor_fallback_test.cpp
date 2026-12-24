@@ -518,6 +518,46 @@ TEST_F(IoReactorFallbackTest, ReactorPumpDemuxesOutOfOrderCompletions)
 	EXPECT_FALSE(std::string_view(second.data(), second.size()).empty());
 }
 
+TEST_F(IoReactorFallbackTest, ReadCallbacksProgressWithEveryCpuWorkerOccupied)
+{
+	std::counting_semaphore<2> started(0), release(0);
+	std::binary_semaphore done(0);
+	std::atomic<int> completed{ 0 };
+	std::array<std::byte, 2> dst{ };
+	auto file = std::make_shared<MemoryRandomAccessFile>("ab");
+	CpuThreadPool cpu(2);
+	AsyncRuntime runtime(cpu, { .blocking_io_threads = 1 });
+	AsyncRandomAccessFile reader(runtime, file);
+
+	for (int i = 0; i < 2; ++i)
+		cpu.Submit([&] {
+			started.release();
+			release.acquire();
+		});
+	const bool held = started.try_acquire_for(2s) && started.try_acquire_for(2s);
+	auto check = [&](std::size_t expected) {
+		return [&, expected](Result<std::size_t> bytes) {
+			EXPECT_TRUE(runtime.BlockingIoExecutor().IsCurrentWorker());
+			EXPECT_TRUE(bytes && *bytes == expected);
+			if (++completed == 4)
+				done.release();
+		};
+	};
+	reader.ReadAtAsyncCallback(0, std::span(dst).first(1), check(1));
+	ReadAtAsyncCallback(runtime, *file, 1, std::span(dst).last(1), check(1));
+	reader.ReadAtAsyncCallback(0, { }, check(0));
+	ReadAtAsyncCallback(runtime, *file, 0, { }, check(0));
+
+	const bool progressed = done.try_acquire_for(2s);
+	release.release(2);
+	if (!progressed)
+		EXPECT_TRUE(done.try_acquire_for(2s)); // Drain delayed callbacks before tearing down the runtime.
+	EXPECT_TRUE(held);
+	ASSERT_TRUE(progressed);
+	EXPECT_EQ(dst[0], std::byte{ 'a' });
+	EXPECT_EQ(dst[1], std::byte{ 'b' });
+}
+
 TEST_F(IoReactorFallbackTest, AsyncRandomAccessFileFallsBackWhenReactorUnavailable)
 {
 	CpuThreadPool scheduler(4);

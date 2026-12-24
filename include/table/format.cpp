@@ -1,11 +1,11 @@
 #include "table/format.h"
 #include "async_env.h"
+#include "async_runtime.h"
 #include "coding.h"
 #include <cstddef>
 #include "crc32.h"
 #include "options.h"
 
-#include <atomic>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -157,39 +157,18 @@ namespace prism
 
 	struct AsyncBlockReadOp::State
 	{
-		static constexpr int kSuspending = 0;
-		static constexpr int kCompleted = 1;
-		static constexpr int kSuspended = 2;
-
 		const AsyncRandomAccessFile* file = nullptr;
 		ReadOptions options;
 		BlockHandle handle;
 		std::optional<Result<BlockContents>> result;
 		std::exception_ptr exception;
-		std::coroutine_handle<> continuation;
-		std::atomic<int> status{ kSuspending };
+		Continuation continuation;
 
 		State(const AsyncRandomAccessFile& file_arg, ReadOptions options_arg, BlockHandle handle_arg)
 		    : file(&file_arg)
 		    , options(std::move(options_arg))
 		    , handle(handle_arg)
 		{
-		}
-
-		void Finish()
-		{
-			auto expected = kSuspending;
-			if (status.compare_exchange_strong(expected, kCompleted, std::memory_order_acq_rel, std::memory_order_acquire))
-			{
-				return;
-			}
-			continuation.resume();
-		}
-
-		bool TrySuspend()
-		{
-			auto expected = kSuspending;
-			return status.compare_exchange_strong(expected, kSuspended, std::memory_order_acq_rel, std::memory_order_acquire);
 		}
 
 		void Start(std::shared_ptr<State> self)
@@ -203,7 +182,7 @@ namespace prism
 				{
 					self->exception = std::current_exception();
 				}
-				self->Finish();
+				self->continuation.Complete();
 			});
 		}
 	};
@@ -218,16 +197,19 @@ namespace prism
 	AsyncBlockReadOp& AsyncBlockReadOp::operator=(AsyncBlockReadOp&&) noexcept = default;
 	AsyncBlockReadOp::Awaiter::~Awaiter() = default;
 
-	bool AsyncBlockReadOp::Awaiter::await_ready() const noexcept
+	AsyncBlockReadOp AsyncBlockReadOp::ResumeOn(ResumeTarget target) && noexcept
 	{
-		return state->status.load(std::memory_order_acquire) == State::kCompleted;
+		state_->continuation.Bind(target);
+		return std::move(*this);
 	}
+
+	bool AsyncBlockReadOp::Awaiter::await_ready() const noexcept { return false; }
 
 	bool AsyncBlockReadOp::Awaiter::await_suspend(std::coroutine_handle<> handle) const
 	{
-		state->continuation = handle;
+		state->continuation.Start(handle, &state->file->runtime_->CpuExecutor(), !AsyncRuntime::IsDedicatedWorker());
 		state->Start(state);
-		return state->TrySuspend();
+		return state->continuation.TrySuspend();
 	}
 
 	Result<BlockContents> AsyncBlockReadOp::Awaiter::await_resume() const

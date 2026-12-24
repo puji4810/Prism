@@ -126,48 +126,32 @@ namespace prism
 	void TableCache::GetAsyncCallback(AsyncRuntime& runtime, ReadOptions options, uint64_t file_number, uint64_t file_size, std::string key,
 	    void* arg, prism::Table::HandleResult handle_result, std::move_only_function<void(Status)> completion)
 	{
-		Cache::Handle* handle = LookupTable(file_number);
-		if (handle == nullptr)
+		if (auto* handle = LookupTable(file_number))
 		{
-			// Opening a table reads its metadata synchronously. Only blocking
-			// I/O workers may do that inline, including on later L0 candidates.
-			if (!runtime.BlockingIoExecutor().IsCurrentWorker())
-			{
-				runtime.BlockingIoExecutor().Submit(
-				    [this, &runtime, file_number, file_size, options = std::move(options), key = std::move(key), arg,
-				        handle_result, completion = std::move(completion)]() mutable {
-					    Cache::Handle* opened = nullptr;
-					    Status open_status = FindTable(file_number, file_size, &opened);
-					    // The handle stays held across the executor hop: releasing it
-					    // here and re-looking-up on the CPU lane would open the same
-					    // table again whenever the entry is evicted in between.
-					    runtime.CpuExecutor().Submit(
-					        [this, &runtime, open_status, opened, options = std::move(options), key = std::move(key), arg,
-					            handle_result, completion = std::move(completion)]() mutable {
-						        if (!open_status.ok())
-						        {
-							        completion(open_status);
-							        return;
-						        }
-						        GetAsyncWithHandle(
-						            runtime, opened, std::move(options), std::move(key), arg, handle_result, std::move(completion));
-					        });
-				    });
-				return;
-			}
-			const Status open_status = FindTable(file_number, file_size, &handle);
-			if (!open_status.ok())
-			{
-				completion(open_status);
-				return;
-			}
+			GetAsyncWithHandle(runtime, handle, std::move(options), std::move(key), arg, handle_result, std::move(completion));
+			return;
 		}
 
-		GetAsyncWithHandle(runtime, handle, std::move(options), std::move(key), arg, handle_result, std::move(completion));
+		// Cold opens synchronously read metadata. Continue with the pinned handle
+		// on the I/O worker, including when searching a later L0 candidate.
+		auto open = [this, &runtime, file_number, file_size, options = std::move(options), key = std::move(key), arg, handle_result,
+		                completion = std::move(completion)]() mutable {
+			Cache::Handle* handle = nullptr;
+			Status status = FindTable(file_number, file_size, &handle);
+			if (!status.ok())
+			{
+				completion(std::move(status));
+				return;
+			}
+			GetAsyncWithHandle(runtime, handle, std::move(options), std::move(key), arg, handle_result, std::move(completion));
+		};
+		auto& io = runtime.BlockingIoExecutor();
+		if (!io.TryRunInline(open))
+			io.Submit(std::move(open));
 	}
 
-	void TableCache::GetAsyncWithHandle(AsyncRuntime& runtime, Cache::Handle* handle, ReadOptions options, std::string key,
-	    void* arg, prism::Table::HandleResult handle_result, std::move_only_function<void(Status)> completion)
+	void TableCache::GetAsyncWithHandle(AsyncRuntime& runtime, Cache::Handle* handle, ReadOptions options, std::string key, void* arg,
+	    prism::Table::HandleResult handle_result, std::move_only_function<void(Status)> completion)
 	{
 		auto* entry = reinterpret_cast<TableCacheEntry*>(cache_->Value(handle));
 		entry->table()->InternalGetAsyncCallback(runtime, *entry->file(), std::move(options), std::move(key), arg, handle_result,

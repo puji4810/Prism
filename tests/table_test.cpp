@@ -445,10 +445,8 @@ TEST_F(TableCacheOwnershipTest, IteratorKeepsTableAliveAfterEvict)
 	// Iterator destruction will release the cache handle
 }
 
-// Regression: a cold-opened table handle must stay held across the
-// blocking-lane -> CPU-executor hop. Evicting the entry in that window must
-// not make the continuation miss the cache and open the same table again.
-TEST_F(TableCacheOwnershipTest, ColdOpenHandleSurvivesEvictionBeforeContinuation)
+// A cold read keeps its handle pinned through eviction, even with no CPU capacity.
+TEST_F(TableCacheOwnershipTest, ColdOpenHandleSurvivesEvictionWithCpuWorkersOccupied)
 {
 	using namespace std::chrono_literals;
 
@@ -457,52 +455,48 @@ TEST_F(TableCacheOwnershipTest, ColdOpenHandleSurvivesEvictionBeforeContinuation
 	options.comparator = BytewiseComparator();
 	options.env = &env;
 
-	CpuThreadPool scheduler(2);
-	AsyncRuntimeOptions runtime_options;
-	runtime_options.blocking_io_threads = 1; // One worker makes the fence below strictly ordered after the open job.
-	AsyncRuntime runtime(scheduler, runtime_options);
-	TableCache cache(dbname_.string(), options, 8);
-
-	// Hold every CPU worker so the post-open continuation cannot run yet.
-	std::counting_semaphore<2> cpu_held(0), release_cpu(0);
-	for (int i = 0; i < 2; ++i)
+	struct ReadState
 	{
+		std::binary_semaphore found{ 0 }, resume{ 0 }, done{ 0 };
+		std::string value;
+		Status status;
+	} read;
+	std::counting_semaphore<2> cpu_held(0), release_cpu(0);
+	CpuThreadPool scheduler(2);
+	AsyncRuntime runtime(scheduler, { .blocking_io_threads = 1 });
+	TableCache cache(dbname_.string(), options, 8);
+	for (int i = 0; i < 2; ++i)
 		scheduler.Submit([&] {
 			cpu_held.release();
 			release_cpu.acquire();
 		});
-	}
-	bool held = true;
-	for (int i = 0; i < 2; ++i)
-	{
-		held = cpu_held.try_acquire_for(5s) && held;
-	}
+	const bool held = cpu_held.try_acquire_for(2s) && cpu_held.try_acquire_for(2s);
 
-	std::binary_semaphore open_done(0), done(0);
-	std::string value;
-	Status status;
-	cache.GetAsyncCallback(runtime, ReadOptions(), file_number_, file_size_, "key2", &value,
-	    [](void* out, const Slice&, const Slice& v) {
-		    *static_cast<std::string*>(out) = v.ToString();
+	cache.GetAsyncCallback(
+	    runtime, ReadOptions(), file_number_, file_size_, "key2", &read,
+	    [](void* arg, const Slice&, const Slice& value) {
+		    auto& state = *static_cast<ReadState*>(arg);
+		    state.found.release();
+		    state.resume.acquire();
+		    state.value = value.ToString();
 		    return Status::OK();
 	    },
-	    [&](Status s) {
-		    status = s;
-		    done.release();
+	    [&](Status status) {
+		    read.status = std::move(status);
+		    read.done.release();
 	    });
 
-	// The single blocking-io worker runs this fence only after the open job
-	// has queued its CPU continuation — the eviction window under test.
-	runtime.BlockingIoExecutor().Submit([&] { open_done.release(); });
-	const bool opened = open_done.try_acquire_for(5s);
+	const bool found = read.found.try_acquire_for(2s);
 	cache.Evict(file_number_);
+	read.resume.release();
+	const bool finished = found && read.done.try_acquire_for(2s);
 	release_cpu.release(2);
-	const bool finished = done.try_acquire_for(5s);
+	if (!finished)
+		EXPECT_TRUE(read.done.try_acquire_for(2s));
 
-	ASSERT_TRUE(held) << "latch jobs did not occupy the CPU workers";
-	ASSERT_TRUE(opened) << "cold open did not complete on the blocking lane";
-	ASSERT_TRUE(finished) << "async read did not complete";
-	EXPECT_TRUE(status.ok());
-	EXPECT_EQ(value, "value2");
-	EXPECT_EQ(env.opens.load(), 1) << "the table was reopened after eviction — the cold-open handle did not survive the executor hop";
+	EXPECT_TRUE(held);
+	ASSERT_TRUE(finished) << "cold read depended on an available CPU worker";
+	EXPECT_TRUE(read.status.ok());
+	EXPECT_EQ(read.value, "value2");
+	EXPECT_EQ(env.opens.load(), 1);
 }

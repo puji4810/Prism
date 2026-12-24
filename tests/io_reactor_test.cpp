@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <semaphore>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -238,6 +239,45 @@ TEST(IoReactorTest, AsyncRandomAccessFileUsesReactorBackend)
 
 	EXPECT_EQ(task.SyncWait(), contents);
 	EXPECT_EQ(RuntimeMetrics::Instance().fallback_to_blocking_count.load(std::memory_order_relaxed), 0u);
+}
+
+TEST(IoReactorTest, ReadCallbackLeavesPumpWithoutUsingCpuPool)
+{
+	if (IoReactor::Probe() == IoCapability::kUnavailable)
+		GTEST_SKIP() << "io_uring unavailable on this runtime";
+
+	// Force the descriptor path even if the default Env uses mmap.
+	struct DescriptorFile final: RandomAccessFile
+	{
+		explicit DescriptorFile(int fd)
+		    : fd(fd)
+		{
+		}
+		int FileDescriptor() const noexcept override { return fd; }
+		Status Read(uint64_t, size_t, Slice*, char*) const override { return Status::IOError("unexpected fallback"); }
+		int fd;
+	};
+
+	const auto dir = UniqueTestDir();
+	ScopedRemoveAll cleanup(dir);
+	ASSERT_TRUE(std::filesystem::create_directories(dir));
+	ScopedFd fd(::open((dir / "callback").c_str(), O_CREAT | O_TRUNC | O_RDWR, 0644));
+	ASSERT_GE(fd.get(), 0);
+	WriteAll(fd.get(), "abc");
+	DescriptorFile file(fd.get());
+	std::array<std::byte, 2> dst{ };
+	std::binary_semaphore done(0);
+	CpuThreadPool cpu(2);
+	AsyncRuntime runtime(cpu);
+	ASSERT_TRUE(runtime.Io().HasReactor());
+	ReadAtAsyncCallback(runtime, file, 1, dst, [&](Result<std::size_t> bytes) {
+		EXPECT_TRUE(runtime.BlockingIoExecutor().IsCurrentWorker());
+		EXPECT_TRUE(bytes && *bytes == dst.size());
+		done.release();
+	});
+	ASSERT_TRUE(done.try_acquire_for(std::chrono::seconds(2)));
+	EXPECT_EQ(dst[0], std::byte{ 'b' });
+	EXPECT_EQ(dst[1], std::byte{ 'c' });
 }
 
 TEST(IoReactorTest, AsyncWritableFileUsesReactorBackend)

@@ -21,6 +21,9 @@ namespace prism
 {
 	class IoDispatcher;
 
+	// Read callbacks run asynchronously on the blocking I/O executor, even for
+	// empty reads. Keep file and dst alive until completion and avoid waiting
+	// for other work on that executor from the callback.
 	void ReadAtAsyncCallback(AsyncRuntime& runtime,
 	    RandomAccessFile& file,
 	    uint64_t offset,
@@ -47,6 +50,7 @@ namespace prism
 		AsyncReadAtOp& operator=(AsyncReadAtOp&&) noexcept;
 		AsyncReadAtOp(const AsyncReadAtOp&) = delete;
 		AsyncReadAtOp& operator=(const AsyncReadAtOp&) = delete;
+		AsyncReadAtOp ResumeOn(ResumeTarget target) && noexcept;
 
 		Awaiter operator co_await() && noexcept;
 
@@ -74,6 +78,7 @@ namespace prism
 		AsyncReadAtStringOp& operator=(AsyncReadAtStringOp&&) noexcept;
 		AsyncReadAtStringOp(const AsyncReadAtStringOp&) = delete;
 		AsyncReadAtStringOp& operator=(const AsyncReadAtStringOp&) = delete;
+		AsyncReadAtStringOp ResumeOn(ResumeTarget target) && noexcept;
 
 		Awaiter operator co_await() && noexcept;
 
@@ -110,6 +115,8 @@ namespace prism
 		// (i.e., until the awaiting coroutine resumes).
 		// Returns number of bytes actually read.
 		AsyncReadAtOp ReadAtAsync(uint64_t offset, std::span<std::byte> dst) const;
+		// Same callback routing as the free function. The file is retained by
+		// the operation. The caller owns dst until completion.
 		void ReadAtAsyncCallback(
 		    uint64_t offset, std::span<std::byte> dst, std::move_only_function<void(Result<std::size_t>)> completion) const;
 
@@ -118,6 +125,7 @@ namespace prism
 		AsyncReadAtStringOp ReadAtStringAsync(uint64_t offset, std::size_t n) const;
 
 	private:
+		friend class AsyncBlockReadOp;
 		AsyncRuntime* runtime_;
 		std::shared_ptr<RandomAccessFile> file_;
 	};

@@ -13,6 +13,7 @@
 namespace prism
 {
 	class AsyncRuntime;
+	class ResumeTarget;
 	class AsyncRandomAccessFile;
 
 	class BlockHandle
@@ -116,6 +117,7 @@ namespace prism
 		AsyncBlockReadOp(const AsyncBlockReadOp&) = delete;
 		AsyncBlockReadOp& operator=(const AsyncBlockReadOp&) = delete;
 
+		AsyncBlockReadOp ResumeOn(ResumeTarget target) && noexcept;
 		Awaiter operator co_await() && noexcept;
 
 	private:

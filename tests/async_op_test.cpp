@@ -22,9 +22,13 @@
 //   as a crash, assertion failure, or infinite hang under ASan/LSan.
 
 #include "async_op.h"
+#include "async_runtime.h"
 #include "coro_task.h"
 
+#include <algorithm>
 #include <atomic>
+#include <semaphore>
+#include <vector>
 #include <chrono>
 #include <deque>
 #include <stdexcept>
@@ -282,6 +286,74 @@ namespace prism::tests
 		auto result = task.SyncWaitFor(std::chrono::milliseconds(1));
 		ASSERT_TRUE(result.has_value());
 		EXPECT_EQ(result.value(), 99);
+	}
+
+	TEST(AsyncOpTest, ExplicitExecutorOwnsEarlyAndLateCompletion)
+	{
+		InlineScheduler immediate;
+		ManualScheduler work, target;
+		auto run = [&]() -> Task<int> {
+			auto n = co_await AsyncOp<int>(immediate, [] { return 41; }).ResumeOn(target);
+			co_await AsyncOp<void>(work, [] { }).ResumeOn(target);
+			co_return n + 1;
+		};
+		auto task = run();
+		ASSERT_EQ(target.Size(), 1u);
+		EXPECT_TRUE(work.Empty());
+		target.RunOne();
+		ASSERT_EQ(work.Size(), 1u);
+		EXPECT_TRUE(target.Empty());
+		work.RunOne();
+		ASSERT_EQ(target.Size(), 1u);
+		target.RunOne();
+		EXPECT_EQ(task.SyncWait(), 42);
+		EXPECT_TRUE(target.Empty());
+	}
+
+	TEST(AsyncOpTest, RuntimeWorkReturnsToCpuByDefault)
+	{
+		CpuThreadPool cpu(2);
+		AsyncRuntime runtime(cpu);
+		auto check = [&]<class Executor>(Executor& work) -> Task<bool> {
+			bool on_lane = co_await AsyncOp<bool>(work, [&work] { return work.IsCurrentWorker(); });
+			co_return on_lane&& CpuThreadPool::Current() == &cpu && !runtime.IsCurrentWorker();
+		};
+		EXPECT_TRUE(check(runtime.BlockingIoExecutor()).SyncWait());
+		EXPECT_TRUE(check(runtime.DbWriteExecutor()).SyncWait());
+		EXPECT_TRUE(check(runtime.SerialFileExecutor()).SyncWait());
+		EXPECT_TRUE(check(runtime.CompactionExecutor()).SyncWait());
+	}
+
+	TEST(AsyncOpTest, RecursiveDispatchYieldsEvenWithAnEmptyQueue)
+	{
+		ManualScheduler work;
+		std::size_t depth = 0, peak = 0;
+		// Pin one worker so the manual queue is always used on the same thread.
+		std::binary_semaphore parked(0), release(0);
+		CpuThreadPool cpu(2);
+		cpu.Submit([&] {
+			parked.release();
+			release.acquire();
+		});
+		parked.acquire();
+
+		auto chain = [&]() -> Task<int> {
+			co_await AsyncOp<void>(work, [] { }).ResumeOn(cpu);
+			++depth;
+			peak = std::max(peak, depth);
+			if (!work.Empty())
+				work.RunOne();
+			--depth;
+			co_return 1;
+		};
+		std::vector<Task<int>> tasks;
+		for (std::size_t i = 0; i < 3 * CpuThreadPool::kInlineBudget; ++i)
+			tasks.push_back(chain());
+		cpu.Submit([&] { work.RunOne(); });
+		for (auto& task : tasks)
+			EXPECT_EQ(task.SyncWait(), 1);
+		EXPECT_LE(peak, CpuThreadPool::kInlineBudget + 1);
+		release.release();
 	}
 
 } // namespace prism::tests

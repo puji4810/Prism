@@ -3,7 +3,6 @@
 #include "async_runtime.h"
 #include "status.h"
 
-#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <functional>
@@ -26,35 +25,41 @@ namespace prism
 		void ScheduleReadAtCallback(AsyncRuntime& runtime, RandomAccessFile* file, std::shared_ptr<RandomAccessFile> keep_alive,
 		    uint64_t offset, std::span<std::byte> dst, std::move_only_function<void(Result<std::size_t>)> completion)
 		{
+			auto& io = runtime.BlockingIoExecutor();
+			if (dst.empty())
+			{
+				io.Submit([keep_alive = std::move(keep_alive), completion = std::move(completion)]() mutable { completion(0); });
+				return;
+			}
+
 			const int fd = file->FileDescriptor();
 			if (fd >= 0 && dst.size() <= std::numeric_limits<unsigned>::max() && runtime.Io().HasReactor())
 			{
+				// Decoding a block or continuing a table search must leave the reactor pump free.
 				runtime.Io().SubmitRead(fd, dst.data(), static_cast<unsigned>(dst.size()), static_cast<off_t>(offset), 0,
-				    [&runtime, keep_alive = std::move(keep_alive), completion = std::move(completion)](
-				        uint64_t, int completed_result) mutable {
-					    Result<std::size_t> result = completed_result < 0
-					        ? Result<std::size_t>(std::unexpected(ReactorIoError("reactor read", completed_result)))
-					        : Result<std::size_t>(static_cast<std::size_t>(completed_result));
-					    runtime.CpuExecutor().Submit(
-					        [completion = std::move(completion), result = std::move(result)]() mutable { completion(std::move(result)); });
+				    [&io, keep_alive = std::move(keep_alive), completion = std::move(completion)](uint64_t, int result) mutable {
+					    io.Submit([keep_alive = std::move(keep_alive), completion = std::move(completion), result]() mutable {
+						    if (result < 0)
+							    completion(std::unexpected(ReactorIoError("reactor read", result)));
+						    else
+							    completion(static_cast<std::size_t>(result));
+					    });
 				    });
 				return;
 			}
 
-			runtime.BlockingIoExecutor().Submit(
-			    [&runtime, file, keep_alive = std::move(keep_alive), offset, dst, completion = std::move(completion)]() mutable {
-				    Result<std::size_t> result = std::unexpected(Status::IOError("async read callback", "unknown failure"));
-				    try
-				    {
-					    result = file->ReadAt(offset, dst);
-				    }
-				    catch (...)
-				    {
-					    result = std::unexpected(Status::IOError("async read callback", "exception during blocking read"));
-				    }
-				    runtime.CpuExecutor().Submit(
-				        [completion = std::move(completion), result = std::move(result)]() mutable { completion(std::move(result)); });
-			    });
+			io.Submit([file, keep_alive = std::move(keep_alive), offset, dst, completion = std::move(completion)]() mutable {
+				Result<std::size_t> result;
+				try
+				{
+					result = file->ReadAt(offset, dst);
+				}
+				catch (...)
+				{
+					result = std::unexpected(Status::IOError("async read callback", "exception during blocking read"));
+				}
+				completion(std::move(result));
+			});
 		}
 
 		Status WriteWithDispatcher(IoDispatcher& dispatcher, const std::shared_ptr<WritableFile>& file, std::string data)
@@ -99,38 +104,21 @@ namespace prism
 
 		struct ReadStateBase
 		{
-			static constexpr int kSuspending = 0;
-			static constexpr int kCompleted = 1;
-			static constexpr int kSuspended = 2;
-
 			AsyncRuntime* runtime = nullptr;
 			std::shared_ptr<RandomAccessFile> file;
 			uint64_t offset = 0;
-			std::coroutine_handle<> handle;
+			Continuation continuation;
 			std::exception_ptr exception;
-			std::atomic<int> status{ kSuspending };
 
-			void Finish(bool resume_on_cpu)
+			template <typename State>
+			bool Suspend(const std::shared_ptr<State>& self, std::coroutine_handle<> handle)
 			{
-				auto expected = kSuspending;
-				if (status.compare_exchange_strong(expected, kCompleted, std::memory_order_acq_rel, std::memory_order_acquire))
-				{
-					return;
-				}
-				if (resume_on_cpu)
-				{
-					runtime->CpuExecutor().Submit([handle = handle] { handle.resume(); });
-				}
+				continuation.Start(handle, &runtime->CpuExecutor(), !AsyncRuntime::IsDedicatedWorker());
+				if (self->result)
+					continuation.Complete();
 				else
-				{
-					handle.resume();
-				}
-			}
-
-			bool TrySuspend()
-			{
-				auto expected = kSuspending;
-				return status.compare_exchange_strong(expected, kSuspended, std::memory_order_acq_rel, std::memory_order_acquire);
+					self->Start(self);
+				return continuation.TrySuspend();
 			}
 		};
 	}
@@ -149,7 +137,6 @@ namespace prism
 			if (dst.empty())
 			{
 				result = 0;
-				status.store(kCompleted, std::memory_order_release);
 			}
 		}
 
@@ -168,7 +155,7 @@ namespace prism
 					    {
 						    self->result = static_cast<std::size_t>(completed_result);
 					    }
-					    self->Finish(/*resume_on_cpu=*/true);
+					    self->continuation.Complete();
 				    });
 				return;
 			}
@@ -182,7 +169,7 @@ namespace prism
 				{
 					self->exception = std::current_exception();
 				}
-				self->Finish(/*resume_on_cpu=*/true);
+				self->continuation.Complete();
 			});
 		}
 	};
@@ -197,14 +184,15 @@ namespace prism
 	AsyncReadAtOp& AsyncReadAtOp::operator=(AsyncReadAtOp&&) noexcept = default;
 	AsyncReadAtOp::Awaiter::~Awaiter() = default;
 
-	bool AsyncReadAtOp::Awaiter::await_ready() const noexcept { return state->status.load(std::memory_order_acquire) == State::kCompleted; }
-
-	bool AsyncReadAtOp::Awaiter::await_suspend(std::coroutine_handle<> handle) const
+	AsyncReadAtOp AsyncReadAtOp::ResumeOn(ResumeTarget target) && noexcept
 	{
-		state->handle = handle;
-		state->Start(state);
-		return state->TrySuspend();
+		state_->continuation.Bind(target);
+		return std::move(*this);
 	}
+
+	bool AsyncReadAtOp::Awaiter::await_ready() const noexcept { return false; }
+
+	bool AsyncReadAtOp::Awaiter::await_suspend(std::coroutine_handle<> handle) const { return state->Suspend(state, handle); }
 
 	Result<std::size_t> AsyncReadAtOp::Awaiter::await_resume() const
 	{
@@ -231,7 +219,6 @@ namespace prism
 			if (n == 0)
 			{
 				result = std::string();
-				status.store(kCompleted, std::memory_order_release);
 			}
 		}
 
@@ -262,7 +249,7 @@ namespace prism
 					    {
 						    self->CompleteFromByteCount(static_cast<std::size_t>(completed_result));
 					    }
-					    self->Finish(/*resume_on_cpu=*/true);
+					    self->continuation.Complete();
 				    });
 				return;
 			}
@@ -276,7 +263,7 @@ namespace prism
 				{
 					self->exception = std::current_exception();
 				}
-				self->Finish(/*resume_on_cpu=*/true);
+				self->continuation.Complete();
 			});
 		}
 	};
@@ -291,17 +278,15 @@ namespace prism
 	AsyncReadAtStringOp& AsyncReadAtStringOp::operator=(AsyncReadAtStringOp&&) noexcept = default;
 	AsyncReadAtStringOp::Awaiter::~Awaiter() = default;
 
-	bool AsyncReadAtStringOp::Awaiter::await_ready() const noexcept
+	AsyncReadAtStringOp AsyncReadAtStringOp::ResumeOn(ResumeTarget target) && noexcept
 	{
-		return state->status.load(std::memory_order_acquire) == State::kCompleted;
+		state_->continuation.Bind(target);
+		return std::move(*this);
 	}
 
-	bool AsyncReadAtStringOp::Awaiter::await_suspend(std::coroutine_handle<> handle) const
-	{
-		state->handle = handle;
-		state->Start(state);
-		return state->TrySuspend();
-	}
+	bool AsyncReadAtStringOp::Awaiter::await_ready() const noexcept { return false; }
+
+	bool AsyncReadAtStringOp::Awaiter::await_suspend(std::coroutine_handle<> handle) const { return state->Suspend(state, handle); }
 
 	Result<std::string> AsyncReadAtStringOp::Awaiter::await_resume() const
 	{
@@ -330,22 +315,12 @@ namespace prism
 	void AsyncRandomAccessFile::ReadAtAsyncCallback(
 	    uint64_t offset, std::span<std::byte> dst, std::move_only_function<void(Result<std::size_t>)> completion) const
 	{
-		if (dst.empty())
-		{
-			runtime_->CpuExecutor().Submit([completion = std::move(completion)]() mutable { completion(0); });
-			return;
-		}
 		ScheduleReadAtCallback(*runtime_, file_.get(), file_, offset, dst, std::move(completion));
 	}
 
 	void ReadAtAsyncCallback(AsyncRuntime& runtime, RandomAccessFile& file, uint64_t offset, std::span<std::byte> dst,
 	    std::move_only_function<void(Result<std::size_t>)> completion)
 	{
-		if (dst.empty())
-		{
-			runtime.CpuExecutor().Submit([completion = std::move(completion)]() mutable { completion(0); });
-			return;
-		}
 		ScheduleReadAtCallback(runtime, &file, nullptr, offset, dst, std::move(completion));
 	}
 
