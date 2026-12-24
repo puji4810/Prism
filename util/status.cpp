@@ -66,6 +66,12 @@ namespace prism
 			case kIOError:
 				type = "IO error: ";
 				break;
+			case kShutdown:
+				type = "Shutdown: ";
+				break;
+			case kBusy:
+				type = "Busy: ";
+				break;
 			default:
 				std::snprintf(tmp, sizeof(tmp), "Unknown code(%d): ", static_cast<int>(code()));
 				type = tmp;

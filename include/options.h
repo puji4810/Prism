@@ -81,8 +81,8 @@ namespace prism
 		// on disk) before converting to a sorted on-disk file.
 		//
 		// Larger values increase performance, especially during bulk loads.
-		// Up to two write buffers may be held in memory at the same time,
-		// so you may wish to adjust this parameter to control memory usage.
+		// One mutable buffer can fill while the previous one flushes.
+		// Checked between write groups, so a group can exceed the threshold.
 		// Also, a larger write buffer will result in a longer recovery time
 		// the next time the database is opened.
 		size_t write_buffer_size = 4 * 1024 * 1024;
@@ -150,6 +150,17 @@ namespace prism
 		// Many applications will benefit from passing the result of
 		// NewBloomFilterPolicy() here.
 		const FilterPolicy* filter_policy = nullptr;
+
+		// Per-DB FIFO limits, excluding the single selected write group.
+		// Count encoded WriteBatch bytes. Either limit returns Busy before
+		// WAL submission. An idle DB always admits one indivisible request,
+		// even if it exceeds the byte limit. Zero disables waiting in the FIFO.
+		size_t max_queued_writes = 1024;
+		size_t max_queued_write_bytes = 8 * 1024 * 1024;
+
+		// Pace writes that are filling the new mutable table faster than
+		// the previous table can flush. Hard rotation and L0 limits always apply.
+		bool enable_write_pacing = true;
 	};
 
 	// Options that control read operations

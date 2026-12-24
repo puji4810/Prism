@@ -1,4 +1,7 @@
 #include "env.h"
+#ifdef PRISM_RUNTIME_METRICS
+#include "runtime_metrics.h"
+#endif
 #include "result.h"
 #include "slice.h"
 #include "status.h"
@@ -356,6 +359,10 @@ namespace prism
 				return status;
 			}
 
+#ifdef PRISM_RUNTIME_METRICS
+			if (is_manifest_)
+				return TimedSync(fd_, filename_, RuntimeMetrics::Instance().manifest_file_sync_total_us);
+#endif
 			return SyncFd(fd_, filename_);
 		}
 
@@ -451,11 +458,26 @@ namespace prism
 			}
 			else
 			{
+#ifdef PRISM_RUNTIME_METRICS
+				status = TimedSync(fd, dirname_, RuntimeMetrics::Instance().manifest_dir_sync_total_us);
+#else
 				status = SyncFd(fd, dirname_);
+#endif
 				::close(fd);
 			}
 			return status;
 		}
+
+#ifdef PRISM_RUNTIME_METRICS
+		static Status TimedSync(int fd, const std::string& path, std::atomic<uint64_t>& total)
+		{
+			const auto start = std::chrono::steady_clock::now();
+			Status s = SyncFd(fd, path);
+			const auto elapsed = std::chrono::steady_clock::now() - start;
+			total.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count(), std::memory_order_relaxed);
+			return s;
+		}
+#endif
 
 		static Status SyncFd(int fd, const std::string& fd_path)
 		{

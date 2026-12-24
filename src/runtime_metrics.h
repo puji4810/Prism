@@ -64,9 +64,18 @@ namespace prism
 		std::atomic<uint64_t> write_l0_wait_total_us{ 0 };
 		std::atomic<uint64_t> write_l0_wait_count{ 0 };
 		std::atomic<uint64_t> write_slowdown_total_us{ 0 };
+		std::atomic<uint64_t> write_pacing_total_us{ 0 };
 		std::atomic<uint64_t> write_slowdown_count{ 0 };
+		std::atomic<uint64_t> write_refill_count{ 0 };
+		std::atomic<uint64_t> write_refill_requests{ 0 };
+		std::atomic<uint64_t> write_refill_bytes{ 0 };
+		std::atomic<uint64_t> write_pacing_count{ 0 };
 		std::atomic<uint64_t> write_memtable_rotation_total_us{ 0 };
 		std::atomic<uint64_t> write_memtable_rotation_count{ 0 };
+		std::atomic<uint64_t> write_wal_prepare_hits{ 0 };
+		std::atomic<uint64_t> write_wal_prepare_failures{ 0 };
+		std::atomic<uint64_t> write_wal_prepare_wait_count{ 0 };
+		std::atomic<uint64_t> write_wal_prepare_wait_total_us{ 0 };
 		std::atomic<uint64_t> write_apply_total_us{ 0 };
 		std::atomic<uint64_t> write_apply_count{ 0 };
 		std::atomic<uint64_t> write_apply_batch_iterations_total{ 0 };
@@ -89,10 +98,24 @@ namespace prism
 		std::atomic<uint64_t> compaction_in_job_flush_count{ 0 };
 		std::atomic<uint64_t> compaction_in_job_flush_total_us{ 0 };
 
+		// Flush and publication phases. Build includes SST sync and validation.
+		std::atomic<uint64_t> flush_queue_total_us{ 0 };
+		std::atomic<uint64_t> flush_queue_max_us{ 0 };
+		std::atomic<uint64_t> flush_build_total_us{ 0 };
+		std::atomic<uint64_t> flush_sst_sync_total_us{ 0 };
+		std::atomic<uint64_t> flush_deferred_count{ 0 };
+		std::atomic<uint64_t> merge_deferred_count{ 0 };
+		std::atomic<uint64_t> flush_ready_wait_total_us{ 0 };
+		std::atomic<uint64_t> merge_ready_wait_total_us{ 0 };
+		std::atomic<uint64_t> flush_during_merge_count{ 0 };
+		std::atomic<uint64_t> manifest_dir_sync_total_us{ 0 };
+		std::atomic<uint64_t> manifest_file_sync_total_us{ 0 };
+		std::atomic<uint64_t> write_retry_dispatch_total_us{ 0 };
+		std::atomic<uint64_t> peak_l0_files{ 0 };
+
 		// Scheduler-aware counters. Updates are compiled only with
 		// PRISM_RUNTIME_METRICS so the default scheduler hot path is uninstrumented.
-		std::atomic<uint64_t> foreground_fastpath_submits{ 0 };   // priority-0 submits that bypassed dispatcher
-		std::atomic<uint64_t> foreground_fallback_submits{ 0 };   // Submit() that fell back to priority path
+		std::atomic<uint64_t> foreground_fastpath_submits{ 0 };   // ordinary Submit calls routed to workers
 		std::atomic<uint64_t> steal_attempts{ 0 };                // TrySteal() invocations
 		std::atomic<uint64_t> steal_successes{ 0 };               // TrySteal() that moved jobs
 		std::atomic<uint64_t> worker_local_jobs_completed{ 0 };   // jobs completed from own queue

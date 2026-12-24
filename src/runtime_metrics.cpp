@@ -58,9 +58,18 @@ namespace prism
 		write_l0_wait_total_us.store(0, std::memory_order_relaxed);
 		write_l0_wait_count.store(0, std::memory_order_relaxed);
 		write_slowdown_total_us.store(0, std::memory_order_relaxed);
+		write_pacing_total_us.store(0, std::memory_order_relaxed);
 		write_slowdown_count.store(0, std::memory_order_relaxed);
+		write_refill_count.store(0, std::memory_order_relaxed);
+		write_refill_requests.store(0, std::memory_order_relaxed);
+		write_refill_bytes.store(0, std::memory_order_relaxed);
+		write_pacing_count.store(0, std::memory_order_relaxed);
 		write_memtable_rotation_total_us.store(0, std::memory_order_relaxed);
 		write_memtable_rotation_count.store(0, std::memory_order_relaxed);
+		write_wal_prepare_hits.store(0, std::memory_order_relaxed);
+		write_wal_prepare_failures.store(0, std::memory_order_relaxed);
+		write_wal_prepare_wait_count.store(0, std::memory_order_relaxed);
+		write_wal_prepare_wait_total_us.store(0, std::memory_order_relaxed);
 		write_apply_total_us.store(0, std::memory_order_relaxed);
 		write_apply_count.store(0, std::memory_order_relaxed);
 		write_apply_batch_iterations_total.store(0, std::memory_order_relaxed);
@@ -81,8 +90,21 @@ namespace prism
 		compaction_in_job_flush_count.store(0, std::memory_order_relaxed);
 		compaction_in_job_flush_total_us.store(0, std::memory_order_relaxed);
 
+		flush_queue_total_us.store(0, std::memory_order_relaxed);
+		flush_queue_max_us.store(0, std::memory_order_relaxed);
+		flush_build_total_us.store(0, std::memory_order_relaxed);
+		flush_sst_sync_total_us.store(0, std::memory_order_relaxed);
+		flush_deferred_count.store(0, std::memory_order_relaxed);
+		merge_deferred_count.store(0, std::memory_order_relaxed);
+		flush_ready_wait_total_us.store(0, std::memory_order_relaxed);
+		merge_ready_wait_total_us.store(0, std::memory_order_relaxed);
+		flush_during_merge_count.store(0, std::memory_order_relaxed);
+		manifest_dir_sync_total_us.store(0, std::memory_order_relaxed);
+		manifest_file_sync_total_us.store(0, std::memory_order_relaxed);
+		write_retry_dispatch_total_us.store(0, std::memory_order_relaxed);
+		peak_l0_files.store(0, std::memory_order_relaxed);
+
 		foreground_fastpath_submits.store(0, std::memory_order_relaxed);
-		foreground_fallback_submits.store(0, std::memory_order_relaxed);
 		steal_attempts.store(0, std::memory_order_relaxed);
 		steal_successes.store(0, std::memory_order_relaxed);
 		worker_local_jobs_completed.store(0, std::memory_order_relaxed);
@@ -167,7 +189,6 @@ namespace prism
 		    "shutdown_wait_count:        %lu\n"
 		    "shutdown_wait_duration_us:  %lu\n"
 		    "foreground_fastpath_submits:    %lu\n"
-		    "foreground_fallback_submits:    %lu\n"
 		    "steal_attempts:             %lu\n"
 		    "steal_successes:            %lu\n"
 		    "worker_local_jobs_completed:%lu\n"
@@ -262,7 +283,6 @@ namespace prism
 		    static_cast<unsigned long>(shutdown_wait_count.load(std::memory_order_relaxed)),
 		    static_cast<unsigned long>(shutdown_wait_duration_us.load(std::memory_order_relaxed)),
 		    static_cast<unsigned long>(foreground_fastpath_submits.load(std::memory_order_relaxed)),
-		    static_cast<unsigned long>(foreground_fallback_submits.load(std::memory_order_relaxed)),
 		    static_cast<unsigned long>(steal_attempts.load(std::memory_order_relaxed)),
 		    static_cast<unsigned long>(steal_successes.load(std::memory_order_relaxed)),
 		    static_cast<unsigned long>(worker_local_jobs_completed.load(std::memory_order_relaxed)),
@@ -277,9 +297,18 @@ namespace prism
 		    "write_l0_wait_count:        %lu\n"
 		    "write_l0_wait_total_us:     %lu\n"
 		    "write_slowdown_count:       %lu\n"
+		    "write_refill_count:         %lu\n"
+		    "write_refill_requests:      %lu\n"
+		    "write_refill_bytes:         %lu\n"
+		    "write_pacing_count:         %lu\n"
 		    "write_slowdown_total_us:    %lu\n"
+		    "write_pacing_total_us:      %lu\n"
 		    "write_memtable_rotation_count:%lu\n"
 		    "write_memtable_rotation_total_us:%lu\n"
+		    "write_wal_prepare_hits:%lu\n"
+		    "write_wal_prepare_failures:%lu\n"
+		    "write_wal_prepare_wait_count:%lu\n"
+		    "write_wal_prepare_wait_total_us:%lu\n"
 		    "compaction_memtable_flush_count:%lu\n"
 		    "compaction_memtable_flush_total_us:%lu\n"
 		    "compaction_memtable_flush_max_us:%lu\n"
@@ -299,9 +328,18 @@ namespace prism
 		    static_cast<unsigned long>(write_l0_wait_count.load(std::memory_order_relaxed)),
 		    static_cast<unsigned long>(write_l0_wait_total_us.load(std::memory_order_relaxed)),
 		    static_cast<unsigned long>(write_slowdown_count.load(std::memory_order_relaxed)),
+		    static_cast<unsigned long>(write_refill_count.load(std::memory_order_relaxed)),
+		    static_cast<unsigned long>(write_refill_requests.load(std::memory_order_relaxed)),
+		    static_cast<unsigned long>(write_refill_bytes.load(std::memory_order_relaxed)),
+		    static_cast<unsigned long>(write_pacing_count.load(std::memory_order_relaxed)),
 		    static_cast<unsigned long>(write_slowdown_total_us.load(std::memory_order_relaxed)),
+		    static_cast<unsigned long>(write_pacing_total_us.load(std::memory_order_relaxed)),
 		    static_cast<unsigned long>(write_memtable_rotation_count.load(std::memory_order_relaxed)),
 		    static_cast<unsigned long>(write_memtable_rotation_total_us.load(std::memory_order_relaxed)),
+		    static_cast<unsigned long>(write_wal_prepare_hits.load(std::memory_order_relaxed)),
+		    static_cast<unsigned long>(write_wal_prepare_failures.load(std::memory_order_relaxed)),
+		    static_cast<unsigned long>(write_wal_prepare_wait_count.load(std::memory_order_relaxed)),
+		    static_cast<unsigned long>(write_wal_prepare_wait_total_us.load(std::memory_order_relaxed)),
 		    static_cast<unsigned long>(compaction_memtable_flush_count.load(std::memory_order_relaxed)),
 		    static_cast<unsigned long>(compaction_memtable_flush_total_us.load(std::memory_order_relaxed)),
 		    static_cast<unsigned long>(compaction_memtable_flush_max_us.load(std::memory_order_relaxed)),
@@ -311,6 +349,34 @@ namespace prism
 		    static_cast<unsigned long>(compaction_trivial_move_count.load(std::memory_order_relaxed)),
 		    static_cast<unsigned long>(compaction_in_job_flush_count.load(std::memory_order_relaxed)),
 		    static_cast<unsigned long>(compaction_in_job_flush_total_us.load(std::memory_order_relaxed)));
+
+		std::fprintf(stderr,
+		    "flush_queue_total_us: %lu\n"
+		    "flush_queue_max_us: %lu\n"
+		    "flush_build_total_us: %lu\n"
+		    "flush_sst_sync_total_us: %lu\n"
+		    "flush_deferred_count: %lu\n"
+		    "merge_deferred_count: %lu\n"
+		    "flush_ready_wait_total_us: %lu\n"
+		    "merge_ready_wait_total_us: %lu\n"
+		    "flush_during_merge_count: %lu\n"
+		    "manifest_dir_sync_total_us: %lu\n"
+		    "manifest_file_sync_total_us: %lu\n"
+		    "write_retry_dispatch_total_us: %lu\n"
+		    "peak_l0_files: %lu\n",
+		    static_cast<unsigned long>(flush_queue_total_us.load(std::memory_order_relaxed)),
+		    static_cast<unsigned long>(flush_queue_max_us.load(std::memory_order_relaxed)),
+		    static_cast<unsigned long>(flush_build_total_us.load(std::memory_order_relaxed)),
+		    static_cast<unsigned long>(flush_sst_sync_total_us.load(std::memory_order_relaxed)),
+		    static_cast<unsigned long>(flush_deferred_count.load(std::memory_order_relaxed)),
+		    static_cast<unsigned long>(merge_deferred_count.load(std::memory_order_relaxed)),
+		    static_cast<unsigned long>(flush_ready_wait_total_us.load(std::memory_order_relaxed)),
+		    static_cast<unsigned long>(merge_ready_wait_total_us.load(std::memory_order_relaxed)),
+		    static_cast<unsigned long>(flush_during_merge_count.load(std::memory_order_relaxed)),
+		    static_cast<unsigned long>(manifest_dir_sync_total_us.load(std::memory_order_relaxed)),
+		    static_cast<unsigned long>(manifest_file_sync_total_us.load(std::memory_order_relaxed)),
+		    static_cast<unsigned long>(write_retry_dispatch_total_us.load(std::memory_order_relaxed)),
+		    static_cast<unsigned long>(peak_l0_files.load(std::memory_order_relaxed)));
 #endif
 	}
 

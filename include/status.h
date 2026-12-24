@@ -50,6 +50,12 @@ namespace prism
 
 		static Status IOError(const Slice& msg, const Slice& msg2 = Slice()) { return Status(kIOError, msg, msg2); }
 
+		static Status Shutdown() { return Status(kShutdown, "database shutting down", Slice()); }
+		static Status Busy(const Slice& message) { return Status(kBusy, message, Slice()); }
+
+		bool IsShutdown() const { return code() == kShutdown; }
+		bool IsBusy() const { return code() == kBusy; }
+
 		// Returns true iff the status indicates success.
 		bool ok() const { return (state_ == nullptr); }
 
@@ -80,7 +86,9 @@ namespace prism
 			kCorruption = 2,
 			kNotSupported = 3,
 			kInvalidArgument = 4,
-			kIOError = 5
+			kIOError = 5,
+			kShutdown = 6,
+			kBusy = 7
 		};
 
 		Code code() const { return (state_ == nullptr) ? kOk : static_cast<Code>(state_[4]); }
