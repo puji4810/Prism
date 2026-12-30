@@ -1,0 +1,264 @@
+--- a/include/scheduler.h
++++ b/include/scheduler.h
+@@ -21,6 +21,8 @@
+ 
+ namespace prism
+ {
++	enum class WakePolicy { hybrid, pull, poll, notify, event, scout, watch };
++	inline constexpr auto policy = WakePolicy::WAKE_POLICY;
+ 	class InlineJob
+ 	{
+ 	public:
+@@ -225,6 +227,9 @@
+ 			std::atomic<bool> waiting_{ false };
+ 
+ 		public:
++#ifdef STUDY_SNAPSHOT
++			std::atomic<std::uint64_t> version_{ 0 };
++#endif
+ 			std::binary_semaphore semaphore_{ 0 };
+ 
+ 			std::size_t Load() const noexcept { return load_.load(std::memory_order_relaxed); }
+@@ -243,6 +248,9 @@
+ 				if (!IsWaitingLocked())
+ 					return false;
+ 				waiting_.store(false, std::memory_order_relaxed);
++#ifdef STUDY_SNAPSHOT
++				++version_;
++#endif
+ 				std::forward<OnWake>(on_wake)();
+ 				return true;
+ 			}
+@@ -260,6 +268,9 @@
+ 			void RegisterWaitLocked(OnRegisterWait&& on_register_wait)
+ 			{
+ 				waiting_.store(true, std::memory_order_relaxed);
++#ifdef STUDY_SNAPSHOT
++				++version_;
++#endif
+ 				std::forward<OnRegisterWait>(on_register_wait)();
+ 			}
+ 
+@@ -368,6 +379,8 @@
+ 	// - Semaphores (priority_waiter_, lazy_waiter_, WorkThread::semaphore_) for coordination
+ 	class CpuThreadPool
+ 	{
++		friend struct Probe;
++		void SignalPeer(std::size_t owner);
+ 	public:
+ 		// Context: Opaque handle to a worker thread, captured by CaptureContext().
+ 		// Used for affinity-based task submission (SubmitIn).
+@@ -549,6 +562,23 @@
+ 			template <typename F>
+ 			std::size_t Emplace(CpuThreadPool& scheduler, F&& job)
+ 			{
++				if constexpr (policy == WakePolicy::poll)
++				{
++					std::lock_guard lock(mutex_);
++					queue_.emplace_back(std::forward<F>(job));
++					load_.store(queue_.size(), std::memory_order_relaxed);
++					return queue_.size();
++				}
++				if constexpr (policy == WakePolicy::notify || policy == WakePolicy::event)
++				{
++					bool woke = false;
++					const auto depth = Shard::Emplace(std::forward<F>(job), [&] {
++						woke = true;
++						scheduler.idle_workers_.fetch_sub(1, std::memory_order_relaxed);
++					});
++					// Zero denotes that the owner already received the wake.
++					return woke ? 0 : depth;
++				}
+ 				return Shard::Emplace(
+ 				    std::forward<F>(job), [&scheduler] { scheduler.idle_workers_.fetch_sub(1, std::memory_order_relaxed); });
+ 			}
+@@ -618,8 +648,18 @@
+ 			}
+ 
+ 			const auto depth = work_threads_[worker_index].Emplace(*this, std::forward<F>(job));
+-			if (depth >= kShareThreshold && idle_workers_.load(std::memory_order_relaxed) != 0)
+-				ShareWork(worker_index);
++			if constexpr (policy == WakePolicy::notify || policy == WakePolicy::event)
++			{
++				if (depth && idle_workers_.load(std::memory_order_relaxed))
++				{
++					SignalPeer(worker_index);
++				}
++			}
++			else if constexpr (policy == WakePolicy::hybrid || policy == WakePolicy::scout || policy == WakePolicy::watch)
++			{
++				if (depth >= kShareThreshold && idle_workers_.load(std::memory_order_relaxed) != 0)
++					ShareWork(worker_index);
++			}
+ 			return true;
+ 		}
+ 		// Amortize queue transfer and wake costs; small fan-outs retain locality.
+@@ -762,6 +802,9 @@
+ 		std::jthread priority_thread_;
+ 
+ 		std::atomic<bool> exit_flag_{ false };
++#ifdef STUDY_SCOUT
++		std::atomic_flag scanning_{};
++#endif
+ 
+ #ifdef PRISM_RUNTIME_METRICS
+ 		static void RecordForegroundFastPathSubmit() noexcept;
+--- a/util/scheduler.cpp
++++ b/util/scheduler.cpp
+@@ -1,4 +1,7 @@
+ #include "scheduler.h"
++#ifdef STUDY_SNAPSHOT
++#include "snapshot_gates.h"
++#endif
+ 
+ #ifdef PRISM_RUNTIME_METRICS
+ #include "runtime_metrics.h"
+@@ -279,9 +282,37 @@
+ 
+ 	void CpuThreadPool::PriorityLoop()
+ 	{
++		std::size_t previous = work_threads_.size();
+ 		while (true)
+ 		{
+-			priority_waiter_.acquire();
++			if constexpr (policy == WakePolicy::watch)
++			{
++				if (!priority_waiter_.try_acquire_for(kBusyRescanInterval))
++				{
++					if (IsExitRequested())
++						break;
++					std::size_t candidate = work_threads_.size();
++					if (HasIdleWorkers())
++					{
++						for (std::size_t i = 0; i < work_threads_.size(); ++i)
++						{
++							if (work_threads_[i].Load() != 0)
++							{
++								candidate = i;
++								break;
++							}
++						}
++					}
++					// Persistent nonempty queue, not necessarily the same job.
++					if (candidate == previous && candidate < work_threads_.size())
++						SignalPeer(candidate);
++					previous = candidate;
++					continue;
++				}
++				previous = work_threads_.size();
++			}
++			else
++				priority_waiter_.acquire();
+ 			if (IsExitRequested())
+ 			{
+ 				break;
+@@ -397,6 +428,8 @@
+ 
+ 	void CpuThreadPool::NotifyBeforeBlocking()
+ 	{
++		if constexpr (policy == WakePolicy::pull || policy == WakePolicy::poll)
++			return;
+ 		if (current_scheduler_ != this)
+ 			return;
+ 
+@@ -404,6 +437,11 @@
+ 		if (work_threads_[index].Load() == 0 || !HasIdleWorkers())
+ 			return;
+ 
++		SignalPeer(index);
++	}
++
++	void CpuThreadPool::SignalPeer(std::size_t index)
++	{
+ 		// The peer runs its usual steal scan after consuming the wake token.
+ 		for (std::size_t offset = 1; offset < work_threads_.size(); ++offset)
+ 		{
+@@ -469,7 +507,7 @@
+ 			auto& victim = scheduler.work_threads_[victim_index];
+ 			// Approximate-load filter: skip locking clearly-empty victims. A stale
+ 			// zero can only delay a steal, never lose it — the idle rescan retries.
+-			if (victim.Load() == 0)
++			if (!(policy == WakePolicy::event && before_sleep) && victim.Load() == 0)
+ 				continue;
+ 			std::scoped_lock lock(mutex_, victim.mutex_);
+ 			if (!queue_.empty())
+@@ -537,8 +575,11 @@
+ 				continue;
+ 			}
+ 
+-			if (TrySteal(scheduler, worker_index, rng_state, false))
++			if (policy != WakePolicy::notify && policy != WakePolicy::event && TrySteal(scheduler, worker_index, rng_state, false))
+ 				continue;
++#ifdef STUDY_SNAPSHOT
++			gate::BeforeRegister(worker_index);
++#endif
+ 			{
+ 				std::lock_guard lock(mutex_);
+ 				// Queue publication, sleep registration and notification share this
+@@ -549,7 +590,38 @@
+ 					break;
+ 				RegisterWaitLocked([&scheduler] { scheduler.idle_workers_.fetch_add(1, std::memory_order_relaxed); });
+ 			}
+-			TrySteal(scheduler, worker_index, rng_state, true);
++#ifdef STUDY_SNAPSHOT
++			gate::Registered(worker_index);
++#endif
++			if constexpr (policy != WakePolicy::notify)
++				TrySteal(scheduler, worker_index, rng_state, true);
++			if constexpr (policy == WakePolicy::notify || policy == WakePolicy::event)
++			{
++				semaphore_.acquire();
++				if constexpr (policy == WakePolicy::notify)
++				{
++					// Only look for a victim on receipt of a signal.
++					if (Load() == 0)
++						TrySteal(scheduler, worker_index, rng_state, true);
++				}
++				continue;
++			}
++#ifdef STUDY_SCOUT
++			// Elect one fast waiter. Pass the role when it receives work.
++			bool scout = !scheduler.scanning_.test_and_set();
++			while (!semaphore_.try_acquire_for(scout ? kBusyRescanInterval : kIdleRescanInterval))
++			{
++				TrySteal(scheduler, worker_index, rng_state, true);
++				if (!scout)
++					scout = !scheduler.scanning_.test_and_set();
++			}
++			if (scout)
++			{
++				scheduler.scanning_.clear();
++				scheduler.SignalPeer(worker_index);
++			}
++			continue;
++#endif
+ 			// Even a successful steal supplies a token through WakeIfWaitingLocked.
+ 			// Consume exactly one before processing jobs or registering sleep again.
+ 			// While any peer is not registered for sleep, rescan on the busy
+@@ -558,13 +630,24 @@
+ 			// sit queued while all peers sleep.
+ 			while (true)
+ 			{
++#ifdef STUDY_SNAPSHOT
++				const bool peers_active = gate::Decide(worker_index, scheduler.work_threads_, scheduler.idle_workers_);
++#else
+ 				const bool peers_active
+ 				    = scheduler.idle_workers_.load(std::memory_order_relaxed) < scheduler.work_threads_.size();
+-				if (semaphore_.try_acquire_for(peers_active ? kBusyRescanInterval : kIdleRescanInterval))
++#endif
++				if (semaphore_.try_acquire_for(peers_active && policy != WakePolicy::watch ? kBusyRescanInterval : kIdleRescanInterval))
+ 				{
+ 					break;
+ 				}
+-				if (peers_active)
++				if constexpr (policy == WakePolicy::poll)
++				{
++					// No enqueue notification. A timed poll must also check its own queue.
++					std::lock_guard lock(mutex_);
++					if (!queue_.empty())
++						WakeIfWaitingLocked(scheduler);
++				}
++				if (peers_active || policy == WakePolicy::poll)
+ 				{
+ 					TrySteal(scheduler, worker_index, rng_state, true);
+ 				}

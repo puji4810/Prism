@@ -1,7 +1,8 @@
 #include "status.h"
+#include <array>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
+#include <string_view>
 
 namespace prism
 {
@@ -38,51 +39,29 @@ namespace prism
 
 	std::string Status::ToString() const
 	{
-		if (state_ == nullptr)
+		static constexpr auto prefixes = std::to_array<std::string_view>(
+		    { "OK", "NotFound: ", "Corruption: ", "Not implemented: ", "Invalid argument: ", "IO error: ", "Shutdown: ", "Busy: " });
+		static_assert(prefixes.size() == kCodeCount);
+
+		if (ok())
+			return std::string(prefixes[kOk]);
+
+		uint32_t length;
+		std::memcpy(&length, state_, sizeof(length));
+		const auto index = code();
+		std::string result;
+		if (index < prefixes.size())
 		{
-			return "OK";
+			const auto prefix = prefixes[index];
+			result.reserve(prefix.size() + length);
+			result.append(prefix);
 		}
 		else
 		{
-			char tmp[30];
-			const char* type;
-			switch (code())
-			{
-			case kOk:
-				type = "OK";
-				break;
-			case kNotFound:
-				type = "NotFound: ";
-				break;
-			case kCorruption:
-				type = "Corruption: ";
-				break;
-			case kNotSupported:
-				type = "Not implemented: ";
-				break;
-			case kInvalidArgument:
-				type = "Invalid argument: ";
-				break;
-			case kIOError:
-				type = "IO error: ";
-				break;
-			case kShutdown:
-				type = "Shutdown: ";
-				break;
-			case kBusy:
-				type = "Busy: ";
-				break;
-			default:
-				std::snprintf(tmp, sizeof(tmp), "Unknown code(%d): ", static_cast<int>(code()));
-				type = tmp;
-				break;
-			}
-			std::string result(type);
-			uint32_t length;
-			std::memcpy(&length, state_, sizeof(length));
-			result.append(state_ + 5, length);
-			return result;
+			result = "Unknown code(" + std::to_string(index) + "): ";
 		}
+		result.append(state_ + 5, length);
+		return result;
 	}
 
 } // namespace prism

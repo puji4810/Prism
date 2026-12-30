@@ -60,7 +60,7 @@ namespace prism
 
 			std::shared_mutex mu;
 			mu.lock();
-			ASSERT_TRUE(vset->LogAndApply(&edit, &mu).ok());
+			ASSERT_TRUE(vset->LogAndApply(edit, mu).ok());
 			mu.unlock();
 		}
 

@@ -3,6 +3,10 @@
 
 using namespace prism;
 
+static_assert(Status::OK().ok());
+static_assert(!Status::OK().IsNotFound() && !Status::OK().IsCorruption() && !Status::OK().IsNotSupportedError()
+    && !Status::OK().IsInvalidArgument() && !Status::OK().IsIOError() && !Status::OK().IsShutdown() && !Status::OK().IsBusy());
+
 TEST(StatusTest, OK)
 {
 	Status s = Status::OK();
@@ -65,6 +69,20 @@ TEST(StatusTest, NotSupported)
 	EXPECT_FALSE(s.ok());
 	EXPECT_TRUE(s.IsNotSupportedError());
 	EXPECT_EQ("Not implemented: operation xyz", s.ToString());
+}
+
+TEST(StatusTest, Shutdown)
+{
+	const auto s = Status::Shutdown();
+	EXPECT_TRUE(s.IsShutdown());
+	EXPECT_EQ("Shutdown: database shutting down", s.ToString());
+}
+
+TEST(StatusTest, BusyWithEmbeddedNull)
+{
+	const auto s = Status::Busy(Slice("a\0b", 3));
+	EXPECT_TRUE(s.IsBusy());
+	EXPECT_EQ(std::string("Busy: a\0b", 9), s.ToString());
 }
 
 TEST(StatusTest, CopyConstructor)

@@ -173,7 +173,6 @@ namespace prism
 		}
 
 		auto& shard = *shards_[target_index];
-		auto wake = [this] { idle_workers_.fetch_sub(1, std::memory_order_relaxed); };
 #ifdef PRISM_RUNTIME_METRICS
 		auto submit_time = std::chrono::steady_clock::now();
 		Job instrumented = [role = role_, submit_time, work = std::move(work)]() mutable {
@@ -184,10 +183,10 @@ namespace prism
 			auto exec_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(exec_end - exec_start).count());
 			RecordRoleCompletion(role, wait_us, exec_us);
 		};
-		const std::size_t depth = shard.Emplace(std::move(instrumented), wake);
+		const std::size_t depth = shard.Emplace(std::move(instrumented), idle_workers_).depth;
 		RecordRoleSubmit(role_, depth);
 #else
-		const std::size_t depth = shard.Emplace(std::move(work), wake);
+		const std::size_t depth = shard.Emplace(std::move(work), idle_workers_).depth;
 #endif
 		if (depth >= kShareThreshold && idle_workers_.load(std::memory_order_relaxed) != 0)
 		{
@@ -212,30 +211,11 @@ namespace prism
 	void BlockingExecutor::ShareWork(std::size_t source_index)
 	{
 		if (!options_.enable_stealing)
-		{
 			return;
-		}
 		auto& source = *shards_[source_index];
-		for (std::size_t offset = 1; offset < shards_.size(); ++offset)
-		{
-			auto& peer = *shards_[(source_index + offset) % shards_.size()];
-			if (!peer.IsWaitingHint())
-			{
-				continue;
-			}
-			std::scoped_lock lock(source.mutex_, peer.mutex_);
-			if (source.queue_.size() < kShareThreshold)
-			{
-				return;
-			}
-			if (!peer.IsWaitingLocked() || !peer.queue_.empty())
-			{
-				continue;
-			}
-			peer.TakeBatchFrom(source, kMaxStealBatch, [](Job&) { });
-			peer.WakeIfWaitingLocked([this] { idle_workers_.fetch_sub(1, std::memory_order_relaxed); });
-			return; // One useful wake per batch, never a broadcast.
-		}
+		source.ShareWork(
+		    source_index, shards_.size(), kShareThreshold, [this](std::size_t i) -> Shard& { return *shards_[i]; },
+		    [&source](Shard& peer) { peer.TakeBatchFrom(source, kMaxStealBatch, [](Job&) { }); }, idle_workers_);
 	}
 
 	bool BlockingExecutor::TrySteal(std::size_t self_index, std::uint64_t& rng_state, bool before_sleep)
@@ -286,7 +266,7 @@ namespace prism
 				continue;
 			}
 			self_shard.TakeBatchFrom(victim, kMaxStealBatch, [](Job&) { });
-			self_shard.WakeIfWaitingLocked([this] { idle_workers_.fetch_sub(1, std::memory_order_relaxed); });
+			self_shard.WakeIfWaitingLocked(idle_workers_);
 #ifdef PRISM_RUNTIME_METRICS
 			switch (role_)
 			{
@@ -308,7 +288,7 @@ namespace prism
 		for (auto& shard : shards_)
 		{
 			std::lock_guard lock(shard->mutex_);
-			shard->WakeIfWaitingLocked([this] { idle_workers_.fetch_sub(1, std::memory_order_relaxed); });
+			shard->WakeIfWaitingLocked(idle_workers_);
 		}
 	}
 
@@ -358,7 +338,7 @@ namespace prism
 				{
 					break;
 				}
-				shard.RegisterWaitLocked([this] { idle_workers_.fetch_add(1, std::memory_order_relaxed); });
+				shard.RegisterWaitLocked(idle_workers_);
 			}
 			TrySteal(worker_index, rng_state, true);
 			// Even a successful steal supplies a token through WakeIfWaitingLocked.

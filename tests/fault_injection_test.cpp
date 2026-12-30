@@ -240,11 +240,11 @@ namespace
 		return current_target;
 	}
 
-	Status ApplyVersionEdit(VersionSet* version_set, VersionEdit* edit)
+	Status ApplyVersionEdit(VersionSet& version_set, VersionEdit& edit)
 	{
 		std::shared_mutex mu;
 		mu.lock();
-		Status s = version_set->LogAndApply(edit, &mu);
+		Status s = version_set.LogAndApply(edit, mu);
 		mu.unlock();
 		return s;
 	}
@@ -401,7 +401,7 @@ TEST_F(FaultInjectionTest, CrashAfterManifestSyncBeforeCurrent)
 	std::shared_mutex mu;
 	mu.lock();
 	env_->SetFailRename(true);
-	Status s = version_set.LogAndApply(&edit, &mu);
+	Status s = version_set.LogAndApply(edit, mu);
 	env_->SetFailRename(false);
 	mu.unlock();
 
@@ -424,7 +424,7 @@ TEST_F(FaultInjectionTest, FailedManifestRewritePreservesCurrentManifestAfterRec
 	VersionSet writer(tmp_path_, &options, &table_cache, &icmp);
 	VersionEdit initial;
 	initial.AddFile(0, 101, 4096, InternalKey("a", 100, kTypeValue), InternalKey("m", 100, kTypeValue));
-	ASSERT_TRUE(ApplyVersionEdit(&writer, &initial).ok());
+	ASSERT_TRUE(ApplyVersionEdit(writer, initial).ok());
 
 	const std::string original_manifest_name = ReadCurrentManifest(tmp_path_);
 	ASSERT_FALSE(original_manifest_name.empty());
@@ -438,7 +438,7 @@ TEST_F(FaultInjectionTest, FailedManifestRewritePreservesCurrentManifestAfterRec
 	failing_edit.AddFile(0, 202, 4096, InternalKey("n", 100, kTypeValue), InternalKey("z", 100, kTypeValue));
 
 	env_->SetFailSync(true);
-	Status s = ApplyVersionEdit(&recovered, &failing_edit);
+	Status s = ApplyVersionEdit(recovered, failing_edit);
 	env_->SetFailSync(false);
 
 	EXPECT_FALSE(s.ok());

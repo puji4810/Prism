@@ -367,23 +367,20 @@ namespace prism
 		}
 	}
 
-	Status VersionSet::LogAndApply(VersionEdit* edit, std::shared_mutex* mu)
+	Status VersionSet::LogAndApply(VersionEdit& edit, std::shared_mutex& mu)
 	{
-		assert(edit != nullptr);
-		assert(mu != nullptr);
-
-		if (edit->HasLogNumber())
+		if (edit.HasLogNumber())
 		{
-			assert(edit->GetLogNumber() >= log_number_);
-			assert(edit->GetLogNumber() < next_file_number_);
+			assert(edit.GetLogNumber() >= log_number_);
+			assert(edit.GetLogNumber() < next_file_number_);
 		}
 		else
 		{
-			edit->SetLogNumber(log_number_);
+			edit.SetLogNumber(log_number_);
 		}
-		if (!edit->HasPrevLogNumber())
+		if (!edit.HasPrevLogNumber())
 		{
-			edit->SetPrevLogNumber(prev_log_number_);
+			edit.SetPrevLogNumber(prev_log_number_);
 		}
 
 		uint64_t manifest_file_number = manifest_file_number_;
@@ -397,8 +394,8 @@ namespace prism
 
 		// Persist a snapshot only. WAL rotations and writes can advance the
 		// live counters during MANIFEST I/O, so never assign these values back.
-		edit->SetNextFile(next_file_number_);
-		edit->SetLastSequence(last_sequence_);
+		edit.SetNextFile(next_file_number_);
+		edit.SetLastSequence(last_sequence_);
 
 		std::unique_ptr<Version> v(NewVersion());
 		{
@@ -425,12 +422,12 @@ namespace prism
 			}
 		}
 
-		mu->unlock();
+		mu.unlock();
 
 		if (s.ok())
 		{
 			std::string record;
-			edit->EncodeTo(&record);
+			edit.EncodeTo(&record);
 			s = descriptor_log_->AddRecord(record);
 			if (s.ok())
 			{
@@ -447,14 +444,14 @@ namespace prism
 			s = SetCurrentFile(env_, dbname_, manifest_file_number);
 		}
 
-		mu->lock();
+		mu.lock();
 
 		if (s.ok())
 		{
 			AppendVersion(v.release());
 			manifest_file_number_ = manifest_file_number;
-			log_number_ = edit->GetLogNumber();
-			prev_log_number_ = edit->GetPrevLogNumber();
+			log_number_ = edit.GetLogNumber();
+			prev_log_number_ = edit.GetPrevLogNumber();
 		}
 		else if (!new_manifest_file.empty())
 		{
@@ -574,7 +571,7 @@ namespace prism
 
 			std::shared_mutex mu;
 			mu.lock();
-			s = LogAndApply(&bootstrap_edit, &mu);
+			s = LogAndApply(bootstrap_edit, mu);
 			mu.unlock();
 			if (!s.ok())
 			{
@@ -652,7 +649,7 @@ namespace prism
 				break;
 			}
 
-			builder.Apply(&edit);
+			builder.Apply(edit);
 
 			if (edit.HasLogNumber())
 			{
@@ -1014,19 +1011,19 @@ namespace prism
 		base_->Unref();
 	}
 
-	void VersionSet::Builder::Apply(const VersionEdit* edit)
+	void VersionSet::Builder::Apply(const VersionEdit& edit)
 	{
-		for (const auto& compact_pointer : edit->GetCompactPointers())
+		for (const auto& compact_pointer : edit.GetCompactPointers())
 		{
 			vset_->compact_pointer_[compact_pointer.first] = compact_pointer.second.Encode().ToString();
 		}
 
-		for (const auto& deleted_file : edit->GetDeletedFiles())
+		for (const auto& deleted_file : edit.GetDeletedFiles())
 		{
 			levels_[deleted_file.first].deleted_files.insert(deleted_file.second);
 		}
 
-		for (const auto& new_file : edit->GetNewFiles())
+		for (const auto& new_file : edit.GetNewFiles())
 		{
 			const int level = new_file.first;
 			FileMetaData* file = new FileMetaData(new_file.second);

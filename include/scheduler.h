@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -163,7 +164,7 @@ namespace prism
 		using Job = InlineJob;
 
 		void* executor = nullptr;
-		void (*submit)(void*, Job) = nullptr;
+		void (*submit)(void*, Job&&) = nullptr;
 
 		ExecutorRef() = default;
 
@@ -175,7 +176,7 @@ namespace prism
 		{
 		}
 
-		void Submit(Job job) const { submit(executor, std::move(job)); }
+		void Submit(Job&& job) const { submit(executor, std::move(job)); }
 
 		template <typename Executor>
 		Executor* As() const noexcept
@@ -185,7 +186,7 @@ namespace prism
 
 	private:
 		template <typename Executor>
-		static void Dispatch(void* ptr, Job job)
+		static void Dispatch(void* ptr, Job&& job)
 		{
 			static_cast<Executor*>(ptr)->Submit(std::move(job));
 		}
@@ -216,13 +217,20 @@ namespace prism
 		// protects scope links, free slots and the current owner.
 		struct ChildSlot: QueuedJob
 		{
-			ChildSlot* prev = nullptr;
-			ChildSlot* next = nullptr;
-			std::size_t position = 0;
-			ChildSlot* older = nullptr;
-			ChildSlot* newer = nullptr;
-			ReadyQueue* owner = nullptr;
-			ChildGroup* group = nullptr;
+			struct QueueLinks
+			{
+				ChildSlot* prev = nullptr;
+				ChildSlot* next = nullptr;
+				std::size_t position = 0;
+			} queue;
+
+			struct ScopeLinks
+			{
+				ChildSlot* older = nullptr;
+				ChildSlot* newer = nullptr;
+				ReadyQueue* owner = nullptr;
+				ChildGroup* group = nullptr;
+			} scope;
 		};
 
 		struct ChildGroup
@@ -273,7 +281,7 @@ namespace prism
 			void Extract(ChildSlot& slot, QueuedJob& out) noexcept;
 
 		private:
-			bool FirstIsChild() const noexcept { return first && first->position == begin; }
+			bool FirstIsChild() const noexcept { return first && first->queue.position == begin; }
 			void Unlink(ChildSlot& node) noexcept;
 			std::deque<QueuedJob> ordinary;
 			std::size_t begin = 0;
@@ -308,6 +316,16 @@ namespace prism
 		private:
 			std::atomic<bool> waiting_{ false };
 
+			// Called under mutex_ for a registered waiter. Account for the wake
+			// before releasing the token that lets the worker register again.
+			std::size_t ClaimWakeupLocked(std::atomic<std::size_t>& idle_workers) noexcept
+			{
+				waiting_.store(false, std::memory_order_relaxed);
+				const auto prev_idle = idle_workers.fetch_sub(1, std::memory_order_relaxed);
+				assert(prev_idle != 0);
+				return prev_idle;
+			}
+
 		public:
 			std::binary_semaphore semaphore_{ 0 };
 
@@ -316,53 +334,78 @@ namespace prism
 			// May be stale. Use only for scheduling decisions outside mutex_.
 			bool IsWaitingHint() const noexcept { return waiting_.load(std::memory_order_relaxed); }
 
-			// Caller must hold mutex_, which serializes all changes to waiting_.
-			bool IsWaitingLocked() const noexcept { return waiting_.load(std::memory_order_relaxed); }
-
-			// On success the caller must release one token. The waiter cannot
-			// register again until it has consumed the matching release.
-			template <typename OnWake>
-			bool TryClaimWakeupLocked(OnWake&& on_wake)
+			// Wake operations return the idle count before the claim, or zero
+			// when no worker was woken. The pool can request patrol after unlock.
+			std::size_t WakeIfWaitingLocked(std::atomic<std::size_t>& idle_workers) noexcept
 			{
-				if (!IsWaitingLocked())
-					return false;
-				waiting_.store(false, std::memory_order_relaxed);
-				std::forward<OnWake>(on_wake)();
-				return true;
+				if (!waiting_.load(std::memory_order_relaxed))
+					return 0;
+				const auto prev_idle = ClaimWakeupLocked(idle_workers);
+				semaphore_.release();
+				return prev_idle;
 			}
 
-			template <typename OnWake>
-			void WakeIfWaitingLocked(OnWake&& on_wake)
+			// Only opportunistic scans may skip a peer based on a stale hint.
+			std::size_t TryWake(std::atomic<std::size_t>& idle_workers) noexcept
 			{
-				if (TryClaimWakeupLocked(std::forward<OnWake>(on_wake)))
-					semaphore_.release();
+				if (!IsWaitingHint())
+					return 0;
+				std::lock_guard lock(mutex_);
+				return WakeIfWaitingLocked(idle_workers);
 			}
 
-			// Register intent to sleep under mutex_. The callback
-			// runs under the same lock for idle-count bookkeeping.
-			template <typename OnRegisterWait>
-			void RegisterWaitLocked(OnRegisterWait&& on_register_wait)
+			// Share at most one batch. The source may have drained or the peer
+			// may have been woken between the hint and acquiring both locks.
+			template <typename PeerAt, typename TakeBatch>
+			std::size_t ShareWork(std::size_t index, std::size_t count, std::size_t threshold, PeerAt peer_at, TakeBatch take_batch,
+			    std::atomic<std::size_t>& idle_workers)
 			{
+				for (std::size_t offset = 1; offset < count; ++offset)
+				{
+					auto& peer = peer_at((index + offset) % count);
+					if (!peer.IsWaitingHint())
+						continue;
+					std::scoped_lock lock(mutex_, peer.mutex_);
+					if (queue_.size() < threshold)
+						return 0;
+					if (!peer.waiting_.load(std::memory_order_relaxed) || !peer.queue_.empty())
+						continue;
+					take_batch(peer);
+					const auto prev_idle = peer.ClaimWakeupLocked(idle_workers);
+					peer.semaphore_.release();
+					return prev_idle;
+				}
+				return 0;
+			}
+
+			void RegisterWaitLocked(std::atomic<std::size_t>& idle_workers) noexcept
+			{
+				assert(!waiting_.load(std::memory_order_relaxed));
 				waiting_.store(true, std::memory_order_relaxed);
-				std::forward<OnRegisterWait>(on_register_wait)();
+				idle_workers.fetch_add(1, std::memory_order_relaxed);
 			}
 
-			// Pushes a local job, publishes the queue depth and wakes the worker
-			// when it is sleeping. Returns the resulting queue depth.
-			template <typename F, typename OnWake>
-			std::size_t Emplace(F&& element, OnWake&& on_wake)
+			struct EmplaceResult
+			{
+				std::size_t depth;
+				std::size_t prev_idle; // Zero if no wake was needed.
+			};
+
+			template <typename F>
+			EmplaceResult Emplace(F&& element, std::atomic<std::size_t>& idle_workers)
 			{
 				std::unique_lock lock(mutex_);
 				queue_.emplace_back(std::forward<F>(element));
 				const std::size_t depth = queue_.size();
 				load_.store(depth, std::memory_order_relaxed);
-				if (TryClaimWakeupLocked(std::forward<OnWake>(on_wake)))
-				{
-					// A resumed continuation can pop immediately on wakeup.
-					lock.unlock();
-					semaphore_.release();
-				}
-				return depth;
+				if (!waiting_.load(std::memory_order_relaxed))
+					return { .depth = depth, .prev_idle = 0 };
+
+				const auto prev_idle = ClaimWakeupLocked(idle_workers);
+				// A resumed continuation can pop immediately on wakeup.
+				lock.unlock();
+				semaphore_.release();
+				return { .depth = depth, .prev_idle = prev_idle };
 			}
 
 			bool TryPop(Element& out)
@@ -402,6 +445,12 @@ namespace prism
 			}
 		};
 	}
+
+	enum class SubmitPolicy
+	{
+		Default,
+		PreferIdle
+	};
 
 	// CPU jobs run on N workers with stealable local queues. Submit keeps
 	// nested work local and distributes external submissions round-robin.
@@ -488,6 +537,7 @@ namespace prism
 		// Keep cooperative yields FIFO on this worker. Remote completions
 		// can use a sleeping peer when the preferred worker is occupied.
 		template <typename F>
+		    requires std::constructible_from<Job, F&&>
 		void SubmitContinuation(Context preferred, F&& job)
 		{
 			assert(ShouldAcceptSubmitDuringShutdown());
@@ -495,20 +545,13 @@ namespace prism
 			EmplaceToWorker(std::forward<F>(job), index);
 		}
 
-		void Submit(Job job);
-		template <typename F>
-		    requires(!std::is_same_v<std::decay_t<F>, Job>)
+		// PreferIdle searches for a waiting worker before falling back to
+		// the default queue. Both policies enqueue stealable jobs.
+		template <SubmitPolicy Policy = SubmitPolicy::Default, typename F>
+		    requires std::constructible_from<Job, F&&>
 		void Submit(F&& job)
 		{
-			SubmitJob(std::forward<F>(job));
-		}
-
-		// Prefer a waiting worker for independent work. Fall back to Submit's
-		// queue when none is available. Both routes enqueue stealable jobs.
-		template <typename F>
-		void SubmitParallel(F&& job)
-		{
-			SubmitJob<true>(std::forward<F>(job));
+			SubmitImpl<Policy>(std::forward<F>(job));
 		}
 
 		// Submit job with best-effort same-worker affinity (for cache locality).
@@ -522,12 +565,25 @@ namespace prism
 		//
 		// During shutdown: only worker re-entrant SubmitIn calls are accepted
 		// (identical to Submit policy — see ShouldAcceptSubmitDuringShutdown).
-		void SubmitIn(Context ctx, Job job);
 		template <typename F>
-		    requires(!std::is_same_v<std::decay_t<F>, Job>)
+		    requires std::constructible_from<Job, F&&>
 		void SubmitIn(Context ctx, F&& job)
 		{
-			SubmitInJob(ctx, std::forward<F>(job));
+			assert(ShouldAcceptSubmitDuringShutdown());
+
+			if (ctx.scheduler_ == this && ctx.worker_index_ < work_threads_.size())
+			{
+				EmplaceToWorker(std::forward<F>(job), ctx.worker_index_);
+				return;
+			}
+
+#ifndef NDEBUG
+			std::fprintf(stderr,
+			    "[prism::scheduler] SubmitIn context mismatch: this=%p ctx.scheduler_=%p ctx.worker_index_=%zu."
+			    " Falling back to Submit().\n",
+			    static_cast<const void*>(this), static_cast<const void*>(ctx.scheduler_), ctx.worker_index_);
+#endif
+			Submit(std::forward<F>(job));
 		}
 
 		// Before blocking a pool worker, ask one sleeping peer to steal queued work.
@@ -541,6 +597,12 @@ namespace prism
 
 	private:
 		friend class TaskScope;
+
+		void SubmitScoped(detail::ChildGroup& children, Job&& job)
+		{
+			SubmitImpl(detail::ScopedJob{ .group = children, .job = std::move(job) });
+		}
+
 		void HelpChildren(detail::ChildGroup& children) noexcept;
 
 		// WorkThread: Worker with its own task queue.
@@ -566,15 +628,6 @@ namespace prism
 			void Join();
 			std::thread::id Id() const;
 
-			template <typename F>
-			std::size_t Emplace(CpuThreadPool& scheduler, F&& job)
-			{
-				return Shard::Emplace(std::forward<F>(job), [&scheduler] { scheduler.LeaveIdle(); });
-			}
-
-			// Acquires mutex_ before checking whether the worker needs a wakeup.
-			void WakeIfWaiting(CpuThreadPool& scheduler);
-
 			// DrainRemaining: Execute all tasks left in queue after thread has stopped.
 			// Called from destructor after Join(), so no concurrency.
 			// Returns true if any tasks were drained.
@@ -589,9 +642,6 @@ namespace prism
 			void TakeBatchFrom(WorkThread& victim);
 			bool HandleJobCompletion(QueuedJob& job, CpuThreadPool& scheduler) noexcept;
 
-			// Called with mutex_ held. One notification per transition out of waiting,
-			// rather than one semaphore token per queued job.
-			void WakeIfWaitingLocked(CpuThreadPool& scheduler);
 			std::jthread thread_{ };
 		};
 
@@ -599,8 +649,9 @@ namespace prism
 		void EmplaceToWorker(F&& job, std::size_t worker_index)
 		{
 			assert(worker_index < work_threads_.size());
-			const auto depth = work_threads_[worker_index].Emplace(*this, std::forward<F>(job));
-			if (depth >= kShareThreshold && idle_workers_.load(std::memory_order_relaxed) != 0)
+			const auto [depth, prev_idle] = work_threads_[worker_index].Emplace(std::forward<F>(job), idle_workers_);
+			MaybeRequestPatrol(prev_idle);
+			if (depth >= kShareThreshold && HasIdleWorkers())
 				ShareWork(worker_index);
 		}
 		// Amortize queue transfer and wake costs; small fan-outs retain locality.
@@ -611,10 +662,9 @@ namespace prism
 		std::size_t ChooseContinuationWorker(Context preferred);
 
 		// Only the first worker leaving an all-idle pool needs to restart patrol.
-		// Called under the worker's queue lock on a successful wake claim.
-		void LeaveIdle()
+		void MaybeRequestPatrol(std::size_t prev_idle) noexcept
 		{
-			if (idle_workers_.fetch_sub(1, std::memory_order_relaxed) == work_threads_.size())
+			if (prev_idle == work_threads_.size())
 				RequestPatrol();
 		}
 
@@ -630,37 +680,17 @@ namespace prism
 		//   re-entrant submits after exit_flag_ is set.
 		bool ShouldAcceptSubmitDuringShutdown() const noexcept;
 
-		template <bool PreferIdle = false, typename F>
-		void SubmitJob(F&& job)
+		template <SubmitPolicy Policy = SubmitPolicy::Default, typename F>
+		void SubmitImpl(F&& job)
 		{
 			assert(ShouldAcceptSubmitDuringShutdown());
 			auto index = current_scheduler_ == this ? current_worker_index_ : ChooseSubmissionWorker();
-			if constexpr (PreferIdle)
+			if constexpr (Policy == SubmitPolicy::PreferIdle)
 				index = PreferIdleWorker(index);
 			EmplaceToWorker(std::forward<F>(job), index);
 #ifdef PRISM_RUNTIME_METRICS
 			RecordForegroundFastPathSubmit();
 #endif
-		}
-
-		template <typename F>
-		void SubmitInJob(Context ctx, F&& job)
-		{
-			assert(ShouldAcceptSubmitDuringShutdown());
-
-			if (ctx.scheduler_ == this && ctx.worker_index_ < work_threads_.size())
-			{
-				EmplaceToWorker(std::forward<F>(job), ctx.worker_index_);
-				return;
-			}
-
-#ifndef NDEBUG
-			std::fprintf(stderr,
-			    "[prism::scheduler] SubmitIn context mismatch: this=%p ctx.scheduler_=%p ctx.worker_index_=%zu."
-			    " Falling back to Submit().\n",
-			    static_cast<const void*>(this), static_cast<const void*>(ctx.scheduler_), ctx.worker_index_);
-#endif
-			SubmitJob(std::forward<F>(job));
 		}
 
 		std::vector<WorkThread> work_threads_;

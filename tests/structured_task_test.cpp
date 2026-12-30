@@ -20,6 +20,15 @@ using namespace std::chrono_literals;
 
 namespace
 {
+	// Only TaskScope may submit a child with group bookkeeping.
+	template <typename Pool>
+	concept AcceptsScopedJob = requires(Pool& pool, detail::ScopedJob job) { pool.Submit(std::move(job)); }
+	    || requires(Pool& pool, detail::ScopedJob job) { pool.template Submit<SubmitPolicy::PreferIdle>(std::move(job)); }
+	    || requires(Pool& pool, detail::ScopedJob job) { pool.SubmitIn({ }, std::move(job)); }
+	    || requires(Pool& pool, detail::ScopedJob job) { pool.SubmitContinuation({ }, std::move(job)); };
+
+	static_assert(!AcceptsScopedJob<CpuThreadPool>);
+
 	template <typename Pred>
 	bool WaitUntil(Pred pred, std::chrono::milliseconds timeout = 5s)
 	{
@@ -200,6 +209,34 @@ TEST(StructuredTaskTest, WorkerJoinsChildrenOnItsOwnPool)
 
 	ASSERT_TRUE(joined.try_acquire_for(5s));
 	EXPECT_EQ(completed.load(std::memory_order_relaxed), 8);
+}
+
+TEST(StructuredTaskTest, JoinClaimsChildrenWhileOnlyPeerIsBusy)
+{
+	std::binary_semaphore busy(0), release(0), joined(0);
+	std::array<std::atomic<int>, 8> visits{ };
+	CpuThreadPool pool(2);
+	pool.Submit([&] {
+		busy.release();
+		release.acquire();
+	});
+	const bool occupied = busy.try_acquire_for(5s);
+	if (!occupied)
+		release.release();
+	ASSERT_TRUE(occupied);
+
+	pool.Submit([&] {
+		TaskScope scope(pool);
+		for (std::size_t i = 0; i < visits.size(); ++i)
+			scope.Submit([&, i] { ++visits[i]; });
+		scope.Join();
+		joined.release();
+	});
+	const bool completed = joined.try_acquire_for(5s);
+	release.release();
+	ASSERT_TRUE(completed);
+	for (const auto& count : visits)
+		EXPECT_EQ(count.load(), 1);
 }
 
 TEST(StructuredTaskTest, JoinAsyncFreesEveryWorkerForItsQueuedChildren)

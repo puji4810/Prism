@@ -112,7 +112,7 @@ TEST(SchedulerShutdownTest, AllSubmissionPathsDrainedExactlyOnce)
 			scheduler.Submit([&, i] {
 				++visits[5 * i];
 				scheduler.Submit([&, i] { ++visits[5 * i + 3]; });
-				scheduler.SubmitParallel([&, i] { ++visits[5 * i + 4]; });
+				scheduler.Submit<SubmitPolicy::PreferIdle>([&, i] { ++visits[5 * i + 4]; });
 				auto ctx = scheduler.CaptureContext();
 				ASSERT_TRUE(ctx.IsValid());
 				scheduler.SubmitIn(ctx, [&, i, ctx] {

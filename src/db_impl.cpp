@@ -756,12 +756,12 @@ namespace prism
 		TableJob(const TableJob&) = delete;
 		TableJob& operator=(const TableJob&) = delete;
 
-		FileMetaData& Reserve()
+		uint64_t ReserveLocked()
 		{
 			auto& file = files.emplace_back();
 			file.number = db.versions_->NewFileNumber();
 			db.pending_outputs_.insert(file.number);
-			return file;
+			return file.number;
 		}
 
 		~TableJob() { assert(files.empty()); }
@@ -816,8 +816,10 @@ namespace prism
 		std::unique_ptr<Compaction> merge;
 		bool trivial = false;
 		bool ready = false;
+
 		// Only set when the builder returns before another worker installs this job.
 		Operations::Guard deferred_guard;
+
 #ifdef PRISM_RUNTIME_METRICS
 		std::chrono::steady_clock::time_point ready_at;
 #endif
@@ -1433,14 +1435,20 @@ namespace prism
 
 	Status DBImpl::BuildMemTableLocked(MemTable* mem, TableJob& job)
 	{
-		auto& file = job.Reserve();
+		FileMetaData meta;
+		meta.number = job.ReserveLocked();
 		std::unique_ptr<Iterator> iter(mem->NewIterator());
 		mutex_.unlock();
 		Status s
-		    = BuildTable(dbname_, env_, options_, table_cache_, file.number, iter.get(), &file.file_size, &file.smallest, &file.largest);
+		    = BuildTable(dbname_, env_, options_, table_cache_, meta.number, iter.get(), &meta.file_size, &meta.smallest, &meta.largest);
 		mutex_.lock();
-		if (s.ok() && file.file_size == 0)
-			job.ReleaseLocked();
+		if (s.ok())
+		{
+			if (meta.file_size == 0)
+				job.ReleaseLocked();
+			else
+				job.files.back() = std::move(meta);
+		}
 		return s;
 	}
 
@@ -1514,7 +1522,7 @@ namespace prism
 		auto open_output = [&]() -> Status {
 			assert(!output.IsOpen());
 			mutex_.lock();
-			const auto number = job.Reserve().number;
+			const uint64_t number = job.ReserveLocked();
 			mutex_.unlock();
 			auto file = env_->NewWritableFile(TableFileName(dbname_, number));
 			if (!file)
@@ -1749,7 +1757,7 @@ namespace prism
 		// install slot occupied through publication, including that interval.
 		assert(!installing_version_);
 		installing_version_ = true;
-		Status s = versions_->LogAndApply(&edit, &mutex_);
+		Status s = versions_->LogAndApply(edit, mutex_);
 		const bool flush = job && job == flush_job_.get();
 		if (s.ok())
 		{

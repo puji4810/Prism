@@ -19,6 +19,137 @@
 using namespace prism;
 using namespace std::chrono_literals;
 
+TEST(ReadyQueueTest, ReusedChildSlotMovesJobOnceAndResetsStealState)
+{
+	struct Task
+	{
+		int& moves;
+		explicit Task(int& count)
+		    : moves(count)
+		{
+		}
+		Task(Task&& other) noexcept
+		    : moves(other.moves)
+		{
+			++moves;
+		}
+		void operator()() { }
+	};
+
+	detail::ChildGroup group;
+	detail::ReadyQueue source, target;
+	for (int round = 0; round < 2; ++round)
+	{
+		int moves = 0;
+		InlineJob job{ Task{ moves } };
+		moves = 0;
+		source.emplace_back(detail::ScopedJob{ .group = group, .job = std::move(job) });
+		EXPECT_EQ(moves, 1);
+		target.TakeBack(source);
+		ASSERT_TRUE(source.empty());
+		ASSERT_EQ(target.size(), 1u);
+#ifdef PRISM_RUNTIME_METRICS
+		EXPECT_FALSE(target.front().stolen);
+		target.front().stolen = true;
+#endif
+		auto work = std::move(target.front().job);
+		target.pop_front();
+		EXPECT_TRUE(target.empty());
+		EXPECT_EQ(group.first, nullptr);
+		EXPECT_EQ(group.last, nullptr);
+	}
+}
+
+TEST(WorkerShardTest, CompetingWakeupsClaimOneRegistration)
+{
+	detail::WorkerShard<int> shard;
+	std::atomic<std::size_t> idle{ 0 };
+	{
+		std::lock_guard lock(shard.mutex_);
+		shard.RegisterWaitLocked(idle);
+	}
+
+	std::atomic<int> claims{ 0 };
+	auto wake = [&] {
+		if (shard.TryWake(idle) != 0)
+			++claims;
+	};
+	std::jthread other(wake);
+	wake();
+	other.join();
+
+	EXPECT_EQ(claims.load(), 1);
+	EXPECT_EQ(idle.load(), 0);
+	EXPECT_FALSE(shard.IsWaitingHint());
+	EXPECT_TRUE(shard.semaphore_.try_acquire_for(1s));
+	EXPECT_FALSE(shard.semaphore_.try_acquire());
+}
+
+TEST(WorkerShardTest, EmplaceReportsIdleCountOnlyWhenClaimingAWakeup)
+{
+	detail::WorkerShard<int> shard;
+	std::atomic<std::size_t> idle{ 1 }; // Another worker remains idle.
+	for (int round = 0; round < 2; ++round)
+	{
+		{
+			std::lock_guard lock(shard.mutex_);
+			shard.RegisterWaitLocked(idle);
+		}
+		const auto first = shard.Emplace(1, idle);
+		EXPECT_EQ(first.depth, 1u);
+		EXPECT_EQ(first.prev_idle, 2u);
+		EXPECT_EQ(idle.load(), 1u);
+		const auto second = shard.Emplace(2, idle);
+		EXPECT_EQ(second.depth, 2u);
+		EXPECT_EQ(second.prev_idle, 0u);
+		EXPECT_EQ(shard.TryWake(idle), 0u);
+		EXPECT_EQ(idle.load(), 1u);
+		ASSERT_TRUE(shard.semaphore_.try_acquire_for(1s));
+		EXPECT_FALSE(shard.semaphore_.try_acquire());
+		int value;
+		ASSERT_TRUE(shard.TryPop(value));
+		ASSERT_TRUE(shard.TryPop(value));
+	}
+}
+
+TEST(WorkerShardTest, ShareWakesOnePeerAndRechecksSourceDepth)
+{
+	using Shard = detail::WorkerShard<int>;
+	std::array<Shard, 3> shards;
+	auto& source = shards[0];
+	std::atomic<std::size_t> idle{ 0 };
+	for (auto* peer : { &shards[1], &shards[2] })
+	{
+		std::lock_guard lock(peer->mutex_);
+		peer->RegisterWaitLocked(idle);
+	}
+	for (int i = 0; i < 4; ++i)
+		EXPECT_EQ(source.Emplace(i, idle).prev_idle, 0u);
+
+	auto share = [&] {
+		return source.ShareWork(
+		    0, shards.size(), 4, [&](std::size_t i) -> Shard& { return shards[i]; },
+		    [&](Shard& peer) { peer.TakeBatchFrom(source, 2, [](int&) { }); }, idle);
+	};
+	EXPECT_EQ(share(), 2u);
+	EXPECT_EQ(idle.load(), 1u);
+	ASSERT_TRUE(shards[1].semaphore_.try_acquire_for(1s));
+	EXPECT_EQ(source.Load(), 2u);
+	EXPECT_EQ(shards[1].Load(), 2u);
+	int value;
+	ASSERT_TRUE(shards[1].TryPop(value));
+	EXPECT_EQ(value, 2);
+	ASSERT_TRUE(shards[1].TryPop(value));
+	EXPECT_EQ(value, 3);
+
+	EXPECT_EQ(share(), 0u);
+	EXPECT_EQ(idle.load(), 1u);
+	EXPECT_EQ(source.Load(), 2u);
+	EXPECT_EQ(shards[2].Load(), 0u);
+	EXPECT_TRUE(shards[2].IsWaitingHint());
+	EXPECT_FALSE(shards[2].semaphore_.try_acquire());
+}
+
 // ---------------------------------------------------------------------------
 // Helper: poll until predicate or timeout
 // ---------------------------------------------------------------------------

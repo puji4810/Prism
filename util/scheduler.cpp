@@ -43,43 +43,39 @@ namespace prism
 				auto& block = blocks.emplace_back(std::make_unique<ChildSlot[]>(kBlockSize));
 				for (std::size_t i = 0; i < kBlockSize; ++i)
 				{
-					block[i].newer = free;
+					block[i].scope = { .newer = free };
 					free = &block[i];
 				}
 			}
 
 			auto& slot = *free;
-			free = slot.newer;
+			free = slot.scope.newer;
 			slot.job = std::move(job);
 #ifdef PRISM_RUNTIME_METRICS
 			slot.stolen = false;
 #endif
-			slot.group = this;
-			slot.owner = &owner;
-			slot.older = last;
-			slot.newer = nullptr;
-			(last ? last->newer : first) = &slot;
+			slot.scope = { .older = last, .owner = &owner, .group = this };
+			(last ? last->scope.newer : first) = &slot;
 			last = &slot;
 			return slot;
 		}
 
 		void ChildGroup::Remove(ChildSlot& slot) noexcept
 		{
-			assert(slot.group == this && !slot.job);
-			(slot.older ? slot.older->newer : first) = slot.newer;
-			(slot.newer ? slot.newer->older : last) = slot.older;
-			slot.owner = nullptr;
-			slot.group = nullptr;
-			slot.older = nullptr;
-			slot.newer = free;
+			auto& links = slot.scope;
+			assert(links.group == this && !slot.job);
+			(links.older ? links.older->scope.newer : first) = links.newer;
+			(links.newer ? links.newer->scope.older : last) = links.older;
+			links = { .newer = free };
 			free = &slot;
 		}
 
 		void ReadyQueue::Unlink(ChildSlot& node) noexcept
 		{
-			(node.prev ? node.prev->next : first) = node.next;
-			(node.next ? node.next->prev : last) = node.prev;
-			node.prev = node.next = nullptr;
+			auto& links = node.queue;
+			(links.prev ? links.prev->queue.next : first) = links.next;
+			(links.next ? links.next->queue.prev : last) = links.prev;
+			links = { };
 			--children;
 		}
 
@@ -87,9 +83,8 @@ namespace prism
 		{
 			std::lock_guard lock(child.group.mutex);
 			auto& slot = child.group.Add(std::move(child.job), *this);
-			slot.position = begin + ordinary.size();
-			slot.prev = last;
-			(last ? last->next : first) = &slot;
+			slot.queue = { .prev = last, .position = begin + ordinary.size() };
+			(last ? last->queue.next : first) = &slot;
 			last = &slot;
 			++children;
 		}
@@ -103,14 +98,14 @@ namespace prism
 				return;
 			}
 			auto& slot = *first;
-			std::lock_guard lock(slot.group->mutex);
+			std::lock_guard lock(slot.scope.group->mutex);
 			Unlink(slot);
-			slot.group->Remove(slot);
+			slot.scope.group->Remove(slot);
 		}
 
 		void ReadyQueue::TakeBack(ReadyQueue& victim)
 		{
-			if (!victim.last || victim.last->position != victim.begin + victim.ordinary.size())
+			if (!victim.last || victim.last->queue.position != victim.begin + victim.ordinary.size())
 			{
 				ordinary.push_front(std::move(victim.ordinary.back()));
 				victim.ordinary.pop_back();
@@ -118,12 +113,11 @@ namespace prism
 				return;
 			}
 			auto& slot = *victim.last;
-			std::lock_guard lock(slot.group->mutex);
+			std::lock_guard lock(slot.scope.group->mutex);
 			victim.Unlink(slot);
-			slot.owner = this;
-			slot.position = begin;
-			slot.next = first;
-			(first ? first->prev : last) = &slot;
+			slot.scope.owner = this;
+			slot.queue = { .next = first, .position = begin };
+			(first ? first->queue.prev : last) = &slot;
 			first = &slot;
 			++children;
 		}
@@ -131,10 +125,10 @@ namespace prism
 		// The caller holds both the worker lock and the group lock.
 		void ReadyQueue::Extract(ChildSlot& slot, QueuedJob& out) noexcept
 		{
-			assert(slot.owner == this);
+			assert(slot.scope.owner == this);
 			out = std::move(slot);
 			Unlink(slot);
-			slot.group->Remove(slot);
+			slot.scope.group->Remove(slot);
 		}
 	}
 
@@ -151,14 +145,14 @@ namespace prism
 				std::lock_guard lock(children.mutex);
 				if (!children.first)
 					return;
-				index = children.first->owner->worker_index;
+				index = children.first->scope.owner->worker_index;
 			}
 			detail::QueuedJob child;
 			{
 				auto& worker = work_threads_[index];
 				std::lock_guard worker_lock(worker.mutex_);
 				std::lock_guard group_lock(children.mutex);
-				if (!children.first || children.first->owner != &worker.queue_)
+				if (!children.first || children.first->scope.owner != &worker.queue_)
 					continue;
 				worker.queue_.Extract(*children.first, child);
 				worker.load_.store(worker.queue_.size(), std::memory_order_relaxed);
@@ -228,7 +222,8 @@ namespace prism
 		RequestPatrol();
 		for (auto& t : work_threads_)
 		{
-			t.WakeIfWaiting(*this);
+			std::lock_guard lock(t.mutex_);
+			t.WakeIfWaitingLocked(idle_workers_);
 		}
 	}
 
@@ -241,10 +236,6 @@ namespace prism
 		if (!patrol_requested_.exchange(true, std::memory_order_release))
 			patrol_requested_.notify_one();
 	}
-
-	void CpuThreadPool::Submit(Job job) { SubmitJob(std::move(job)); }
-
-	void CpuThreadPool::SubmitIn(Context ctx, Job job) { SubmitInJob(ctx, std::move(job)); }
 
 	std::size_t CpuThreadPool::ChooseContinuationWorker(Context preferred)
 	{
@@ -362,17 +353,6 @@ namespace prism
 
 	std::thread::id CpuThreadPool::WorkThread::Id() const { return thread_.get_id(); }
 
-	void CpuThreadPool::WorkThread::WakeIfWaitingLocked(CpuThreadPool& scheduler)
-	{
-		Shard::WakeIfWaitingLocked([&scheduler] { scheduler.LeaveIdle(); });
-	}
-
-	void CpuThreadPool::WorkThread::WakeIfWaiting(CpuThreadPool& scheduler)
-	{
-		std::lock_guard lock(mutex_);
-		WakeIfWaitingLocked(scheduler);
-	}
-
 	void CpuThreadPool::NotifyBeforeBlocking()
 	{
 		if (current_scheduler_ != this)
@@ -391,33 +371,21 @@ namespace prism
 		for (std::size_t offset = 1; offset < work_threads_.size(); ++offset)
 		{
 			auto& peer = work_threads_[(index + offset) % work_threads_.size()];
-			if (!peer.IsWaitingHint())
-				continue;
-			std::lock_guard lock(peer.mutex_);
-			if (!peer.IsWaitingLocked())
-				continue;
-			peer.WakeIfWaitingLocked(*this);
-			return;
+			if (const auto prev_idle = peer.TryWake(idle_workers_))
+			{
+				MaybeRequestPatrol(prev_idle);
+				return;
+			}
 		}
 	}
 
 	void CpuThreadPool::ShareWork(std::size_t worker_index)
 	{
 		auto& source = work_threads_[worker_index];
-		for (std::size_t offset = 1; offset < work_threads_.size(); ++offset)
-		{
-			auto& peer = work_threads_[(worker_index + offset) % work_threads_.size()];
-			if (!peer.IsWaitingHint())
-				continue;
-			std::scoped_lock lock(source.mutex_, peer.mutex_);
-			if (source.queue_.size() < kShareThreshold)
-				return;
-			if (!peer.IsWaitingLocked() || !peer.queue_.empty())
-				continue;
-			peer.TakeBatchFrom(source);
-			peer.WakeIfWaitingLocked(*this);
-			return; // One useful wake per batch, never a broadcast.
-		}
+		const auto prev_idle = source.ShareWork(
+		    worker_index, work_threads_.size(), kShareThreshold, [this](std::size_t i) -> WorkThread& { return work_threads_[i]; },
+		    [&source](WorkThread& peer) { peer.TakeBatchFrom(source); }, idle_workers_);
+		MaybeRequestPatrol(prev_idle);
 	}
 
 	void CpuThreadPool::WorkThread::TakeBatchFrom(WorkThread& victim)
@@ -453,13 +421,17 @@ namespace prism
 			// zero can only delay a steal, never lose it — the idle rescan retries.
 			if (victim.Load() == 0)
 				continue;
-			std::scoped_lock lock(mutex_, victim.mutex_);
-			if (!queue_.empty())
-				return false; // A producer supplied local work while we checked peers.
-			if (victim.queue_.empty())
-				continue;
-			TakeBatchFrom(victim);
-			WakeIfWaitingLocked(scheduler);
+			std::size_t prev_idle;
+			{
+				std::scoped_lock lock(mutex_, victim.mutex_);
+				if (!queue_.empty())
+					return false; // A producer supplied local work while we checked peers.
+				if (victim.queue_.empty())
+					continue;
+				TakeBatchFrom(victim);
+				prev_idle = WakeIfWaitingLocked(scheduler.idle_workers_);
+			}
+			scheduler.MaybeRequestPatrol(prev_idle);
 #ifdef PRISM_RUNTIME_METRICS
 			RuntimeMetrics::Instance().steal_successes.fetch_add(1, std::memory_order_relaxed);
 #endif
@@ -529,7 +501,7 @@ namespace prism
 					continue;
 				if (scheduler.IsExitRequested())
 					break;
-				RegisterWaitLocked([&scheduler] { scheduler.idle_workers_.fetch_add(1, std::memory_order_relaxed); });
+				RegisterWaitLocked(scheduler.idle_workers_);
 			}
 			TrySteal(scheduler, worker_index, rng_state, true);
 			// Even a successful steal supplies a token through WakeIfWaitingLocked.

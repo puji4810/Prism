@@ -11,6 +11,44 @@
 using namespace prism;
 using namespace std::chrono_literals;
 
+TEST(ExecutorRefTest, DispatchForwardsWithoutAnExtraMove)
+{
+	struct Executor
+	{
+		void Submit(InlineJob job) { job(); }
+	};
+	struct Task
+	{
+		int& moves;
+		bool& ran;
+		Task(int& moves, bool& ran)
+		    : moves(moves)
+		    , ran(ran)
+		{
+		}
+		Task(Task&& other) noexcept
+		    : moves(other.moves)
+		    , ran(other.ran)
+		{
+			++moves;
+		}
+		void operator()() { ran = true; }
+	};
+
+	Executor executor;
+	ExecutorRef ref(executor);
+	EXPECT_EQ(ref.As<Executor>(), &executor);
+	EXPECT_EQ(ref.As<CpuThreadPool>(), nullptr);
+
+	int moves = 0;
+	bool ran = false;
+	InlineJob job = Task(moves, ran);
+	moves = 0;
+	ref.Submit(std::move(job));
+	EXPECT_TRUE(ran);
+	EXPECT_EQ(moves, 1); // Only the wrapped executor takes the job by value.
+}
+
 // ---------------------------------------------------------------------------
 // Helper: poll until predicate or timeout
 // ---------------------------------------------------------------------------
@@ -380,7 +418,7 @@ TEST(SchedulerContextTest, ParallelChildCanRunWhileParentStaysOccupied)
 	pool.Submit([&] {
 		const auto parent = pool.CaptureContext();
 		EXPECT_TRUE(PollUntil([&] { return pool.HasIdleWorkers(); }));
-		pool.SubmitParallel([&, parent, value = std::make_unique<int>(42)] {
+		pool.Submit<SubmitPolicy::PreferIdle>([&, parent, value = std::make_unique<int>(42)] {
 			EXPECT_EQ(CpuThreadPool::Current(), &pool);
 			EXPECT_NE(pool.CaptureContext(), parent);
 			EXPECT_EQ(*value, 42);
@@ -399,14 +437,14 @@ TEST(SchedulerContextTest, ParallelFallsBackToLocalFifoWhenPeerIsBusy)
 	std::binary_semaphore busy(0), release(0), done(0);
 	std::atomic<int> next{ 0 };
 	CpuThreadPool pool(2);
-	pool.SubmitParallel([&] {
+	pool.Submit<SubmitPolicy::PreferIdle>([&] {
 		busy.release();
 		release.acquire();
 	});
 	const bool held = busy.try_acquire_for(5s);
 	pool.Submit([&] {
 		pool.Submit([&] { EXPECT_EQ(next.fetch_add(1), 1); });
-		pool.SubmitParallel(CpuThreadPool::Job([&] { EXPECT_EQ(next.fetch_add(1), 2); }));
+		pool.Submit<SubmitPolicy::PreferIdle>(CpuThreadPool::Job([&] { EXPECT_EQ(next.fetch_add(1), 2); }));
 		pool.Submit(CpuThreadPool::Job([&] {
 			EXPECT_EQ(next.fetch_add(1), 3);
 			done.release();

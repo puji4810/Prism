@@ -18,12 +18,12 @@ namespace prism
 	{
 	public:
 		// Create a success status.
-		Status() noexcept
+		constexpr Status() noexcept
 		    : state_(nullptr)
 		{
 		}
 
-		~Status() { delete[] state_; }
+		constexpr ~Status() { delete[] state_; }
 
 		Status(const Status& rhs);
 		Status& operator=(const Status& rhs);
@@ -37,7 +37,7 @@ namespace prism
 		Status& operator=(Status&& rhs) noexcept;
 
 		// Return a success status.
-		static Status OK() { return Status(); }
+		static constexpr Status OK() noexcept { return Status(); }
 
 		// Return error status of an appropriate type.
 		static Status NotFound(const Slice& msg, const Slice& msg2 = Slice()) { return Status(kNotFound, msg, msg2); }
@@ -51,35 +51,37 @@ namespace prism
 		static Status IOError(const Slice& msg, const Slice& msg2 = Slice()) { return Status(kIOError, msg, msg2); }
 
 		static Status Shutdown() { return Status(kShutdown, "database shutting down", Slice()); }
+
 		static Status Busy(const Slice& message) { return Status(kBusy, message, Slice()); }
 
-		bool IsShutdown() const { return code() == kShutdown; }
-		bool IsBusy() const { return code() == kBusy; }
+		constexpr bool IsShutdown() const { return code() == kShutdown; }
+
+		constexpr bool IsBusy() const { return code() == kBusy; }
 
 		// Returns true iff the status indicates success.
-		bool ok() const { return (state_ == nullptr); }
+		constexpr bool ok() const { return (state_ == nullptr); }
 
 		// Returns true iff the status indicates a NotFound error.
-		bool IsNotFound() const { return code() == kNotFound; }
+		constexpr bool IsNotFound() const { return code() == kNotFound; }
 
 		// Returns true iff the status indicates a Corruption error.
-		bool IsCorruption() const { return code() == kCorruption; }
+		constexpr bool IsCorruption() const { return code() == kCorruption; }
 
 		// Returns true iff the status indicates an IOError.
-		bool IsIOError() const { return code() == kIOError; }
+		constexpr bool IsIOError() const { return code() == kIOError; }
 
 		// Returns true iff the status indicates a NotSupportedError.
-		bool IsNotSupportedError() const { return code() == kNotSupported; }
+		constexpr bool IsNotSupportedError() const { return code() == kNotSupported; }
 
 		// Returns true iff the status indicates an InvalidArgument.
-		bool IsInvalidArgument() const { return code() == kInvalidArgument; }
+		constexpr bool IsInvalidArgument() const { return code() == kInvalidArgument; }
 
 		// Return a string representation of this status suitable for printing.
 		// Returns the string "OK" for success.
 		std::string ToString() const;
 
 	private:
-		enum Code
+		enum Code : unsigned char
 		{
 			kOk = 0,
 			kNotFound = 1,
@@ -88,10 +90,11 @@ namespace prism
 			kInvalidArgument = 4,
 			kIOError = 5,
 			kShutdown = 6,
-			kBusy = 7
+			kBusy = 7,
+			kCodeCount
 		};
 
-		Code code() const { return (state_ == nullptr) ? kOk : static_cast<Code>(state_[4]); }
+		constexpr Code code() const { return (state_ == nullptr) ? kOk : static_cast<Code>(state_[4]); }
 
 		Status(Code code, const Slice& msg, const Slice& msg2);
 		static const char* CopyState(const char* s);

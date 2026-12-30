@@ -228,11 +228,11 @@ static Status CreatePlaceholderFile(const std::string& fname)
 	return writable.value()->Close();
 }
 
-static Status ApplyEdit(VersionSet* version_set, VersionEdit* edit)
+static Status ApplyEdit(VersionSet& version_set, VersionEdit& edit)
 {
 	std::shared_mutex mu;
 	mu.lock();
-	Status s = version_set->LogAndApply(edit, &mu);
+	Status s = version_set.LogAndApply(edit, mu);
 	mu.unlock();
 	return s;
 }
@@ -352,7 +352,7 @@ TEST_F(ManifestRecoveryTest, WriteSnapshotContainsAllLiveFiles)
 
 	std::shared_mutex mu;
 	mu.lock();
-	Status s = version_set.LogAndApply(&install_edit, &mu);
+	Status s = version_set.LogAndApply(install_edit, mu);
 	mu.unlock();
 	ASSERT_TRUE(s.ok()) << s.ToString();
 
@@ -521,7 +521,7 @@ TEST_F(ManifestRecoveryTest, RecoverUsesManifestAsSourceOfTruth)
 	VersionSet writer(db_path_, &options, &table_cache, &icmp);
 	VersionEdit base;
 	base.AddFile(0, 5, 1024, InternalKey("a", 9, kTypeValue), InternalKey("b", 9, kTypeValue));
-	ASSERT_TRUE(ApplyEdit(&writer, &base).ok());
+	ASSERT_TRUE(ApplyEdit(writer, base).ok());
 
 	while (writer.NextFileNumber() <= 8)
 	{
@@ -533,7 +533,7 @@ TEST_F(ManifestRecoveryTest, RecoverUsesManifestAsSourceOfTruth)
 	with_metadata.SetLogNumber(7);
 	with_metadata.SetPrevLogNumber(6);
 	with_metadata.AddFile(1, 12, 2048, InternalKey("c", 9, kTypeValue), InternalKey("d", 9, kTypeValue));
-	ASSERT_TRUE(ApplyEdit(&writer, &with_metadata).ok());
+	ASSERT_TRUE(ApplyEdit(writer, with_metadata).ok());
 
 	ASSERT_TRUE(CreatePlaceholderFile(TableFileName(db_path_, 900)).ok());
 	ASSERT_TRUE(CreatePlaceholderFile(LogFileName(db_path_, 901)).ok());
@@ -606,7 +606,7 @@ TEST_F(ManifestRecoveryTest, ReuseLogsDisabledDuringManifestRollout)
 	VersionSet writer(db_path_, &options, &table_cache, &icmp);
 	VersionEdit edit;
 	edit.AddFile(0, 4, 100, InternalKey("a", 7, kTypeValue), InternalKey("a", 6, kTypeValue));
-	ASSERT_TRUE(ApplyEdit(&writer, &edit).ok());
+	ASSERT_TRUE(ApplyEdit(writer, edit).ok());
 
 	VersionSet recovered(db_path_, &options, &table_cache, &icmp);
 	bool save_manifest = false;

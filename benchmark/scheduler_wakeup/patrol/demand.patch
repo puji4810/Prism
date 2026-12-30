@@ -1,0 +1,337 @@
+--- a/include/scheduler.h
++++ b/include/scheduler.h
+@@ -21,8 +21,10 @@
+ 
+ namespace prism
+ {
+-	enum class WakePolicy { hybrid, pull, poll, notify, event, scout, watch };
++	enum class WakePolicy { hybrid, pull, poll, notify, event, scout, watch, park, fair, deep };
+ 	inline constexpr auto policy = WakePolicy::WAKE_POLICY;
++	inline constexpr bool bounded_dispatch = policy == WakePolicy::fair || policy == WakePolicy::deep;
++	inline constexpr bool on_demand = policy == WakePolicy::park || bounded_dispatch;
+ 	class InlineJob
+ 	{
+ 	public:
+@@ -381,6 +383,25 @@
+ 	{
+ 		friend struct Probe;
+ 		void SignalPeer(std::size_t owner);
++		void InspectBacklog(std::size_t& previous);
++		void DispatchWithDeadline();
++
++		void SignalDispatcher()
++		{
++			// Merge requests while the first doorbell is still outstanding.
++			if constexpr (bounded_dispatch)
++				if (dispatch_pending_.exchange(true, std::memory_order_acq_rel))
++					return;
++			priority_waiter_.release();
++		}
++
++		void LeaveIdle()
++		{
++			const auto prior = idle_workers_.fetch_sub(1, std::memory_order_relaxed);
++			if constexpr (on_demand)
++				if (prior == work_threads_.size())
++					SignalDispatcher();
++		}
+ 	public:
+ 		// Context: Opaque handle to a worker thread, captured by CaptureContext().
+ 		// Used for affinity-based task submission (SubmitIn).
+@@ -579,8 +600,7 @@
+ 					// Zero denotes that the owner already received the wake.
+ 					return woke ? 0 : depth;
+ 				}
+-				return Shard::Emplace(
+-				    std::forward<F>(job), [&scheduler] { scheduler.idle_workers_.fetch_sub(1, std::memory_order_relaxed); });
++				return Shard::Emplace(std::forward<F>(job), [&scheduler] { scheduler.LeaveIdle(); });
+ 			}
+ 
+ 			// Acquires mutex_ before checking whether the worker needs a wakeup.
+@@ -655,7 +675,7 @@
+ 					SignalPeer(worker_index);
+ 				}
+ 			}
+-			else if constexpr (policy == WakePolicy::hybrid || policy == WakePolicy::scout || policy == WakePolicy::watch)
++			else if constexpr (policy == WakePolicy::hybrid || policy == WakePolicy::scout || policy == WakePolicy::watch || on_demand)
+ 			{
+ 				if (depth >= kShareThreshold && idle_workers_.load(std::memory_order_relaxed) != 0)
+ 					ShareWork(worker_index);
+@@ -711,11 +731,13 @@
+ 		{
+ 			{
+ 				std::lock_guard lock(priority_mutex_);
++				if constexpr (bounded_dispatch)
++					wake = wake && priority_queue_.empty();
+ 				priority_queue_.emplace(std::forward<F>(job), priority);
+ 			}
+ 			if (wake)
+ 			{
+-				priority_waiter_.release();
++				SignalDispatcher();
+ 			}
+ 		}
+ 
+@@ -796,12 +818,17 @@
+ 		std::counting_semaphore<> lazy_waiter_{ 0z };
+ 		std::counting_semaphore<> priority_waiter_{ 0z };
+ 		std::mutex lazy_mutex_;
++#ifdef PATROL_TIMED
++		std::timed_mutex priority_mutex_;
++#else
+ 		std::mutex priority_mutex_;
++#endif
+ 
+ 		std::jthread lazy_thread_;
+ 		std::jthread priority_thread_;
+ 
+ 		std::atomic<bool> exit_flag_{ false };
++		std::atomic<bool> dispatch_pending_{ false };
+ #ifdef STUDY_SCOUT
+ 		std::atomic_flag scanning_{};
+ #endif
+--- a/util/scheduler.cpp
++++ b/util/scheduler.cpp
+@@ -1,4 +1,10 @@
+ #include "scheduler.h"
++#ifdef PATROL_TRACE
++#include "trace.h"
++#define PATROL(call) trace::call
++#else
++#define PATROL(call) ((void)0)
++#endif
+ #ifdef STUDY_SNAPSHOT
+ #include "snapshot_gates.h"
+ #endif
+@@ -142,11 +148,13 @@
+ 	{
+ 		{
+ 			std::lock_guard lock(priority_mutex_);
++			if constexpr (bounded_dispatch)
++				wake = wake && priority_queue_.empty();
+ 			priority_queue_.push(PriorityTask{ std::move(job), priority });
+ 		}
+ 		if (wake)
+ 		{
+-			priority_waiter_.release();
++			SignalDispatcher();
+ 		}
+ 	}
+ 
+@@ -177,8 +185,12 @@
+ 	std::size_t CpuThreadPool::ChooseLeastLoadedWorker() const
+ 	{
+ 		std::size_t best_index = 0;
+-		std::size_t best_load = work_threads_.front().Load();
+-		for (std::size_t i = 1; i < work_threads_.size(); ++i)
++#ifdef PATROL_TRACE
++		if (trace::isolated)
++			best_index = 2;
++#endif
++		std::size_t best_load = work_threads_[best_index].Load();
++		for (std::size_t i = best_index + 1; i < work_threads_.size(); ++i)
+ 		{
+ 			const auto load = work_threads_[i].Load();
+ 			if (load < best_load)
+@@ -280,39 +292,130 @@
+ 		}
+ 	}
+ 
++	// This preserves watch's two consecutive samples of the first nonempty queue.
++	void CpuThreadPool::InspectBacklog(std::size_t& previous)
++	{
++		PATROL(Tick());
++		std::size_t candidate = work_threads_.size();
++		if (HasIdleWorkers())
++		{
++			for (std::size_t i = 0; i < work_threads_.size(); ++i)
++			{
++				if (work_threads_[i].Load() != 0)
++				{
++					candidate = i;
++					break;
++				}
++			}
++		}
++		if (candidate == previous && candidate < work_threads_.size())
++		{
++			PATROL(Attempt());
++			SignalPeer(candidate);
++		}
++		previous = candidate;
++	}
++
++	void CpuThreadPool::DispatchWithDeadline()
++	{
++		using Clock = std::chrono::steady_clock;
++#ifdef PATROL_BATCH
++		constexpr unsigned kBatch = PATROL_BATCH;
++#else
++		constexpr unsigned kBatch = 32;
++#endif
++		std::size_t previous = work_threads_.size();
++		auto due = Clock::now() + kBusyRescanInterval;
++		bool more = false;
++		while (!IsExitRequested())
++		{
++			if (!more)
++			{
++				if (idle_workers_.load(std::memory_order_relaxed) == work_threads_.size())
++				{
++					previous = work_threads_.size();
++					PATROL(Park());
++					priority_waiter_.acquire();
++					due = Clock::now() + kBusyRescanInterval;
++				}
++				else if (!priority_waiter_.try_acquire_until(due))
++				{
++					InspectBacklog(previous);
++					due = Clock::now() + kBusyRescanInterval;
++					continue;
++				}
++				// Acquire requests merged after release but before this reset.
++				// Later publishers can deposit a new token before the next wait.
++				dispatch_pending_.exchange(false, std::memory_order_acq_rel);
++				PATROL(Woken());
++			}
++
++			// A full batch continues directly, without requiring another token.
++			// Always leave the queue lock before sampling or waking a worker.
++			more = true;
++			for (unsigned i = 0; i < kBatch && !IsExitRequested(); ++i)
++			{
++				PriorityTask task;
++				{
++#ifdef PATROL_TIMED
++					std::unique_lock lock(priority_mutex_, std::defer_lock);
++					while (!lock.try_lock_until(due))
++					{
++						if (IsExitRequested())
++							return;
++						InspectBacklog(previous);
++						due = Clock::now() + kBusyRescanInterval;
++					}
++#else
++					std::lock_guard lock(priority_mutex_);
++#endif
++					if (priority_queue_.empty())
++					{
++						more = false;
++						break;
++					}
++					task = std::move(const_cast<PriorityTask&>(priority_queue_.top()));
++					priority_queue_.pop();
++				}
++				(void)TryPushToWorker(std::move(task.job), ChooseLeastLoadedWorker());
++				PATROL(Dispatched());
++			}
++			const auto now = Clock::now();
++			if (now >= due)
++			{
++				InspectBacklog(previous);
++				due = now + kBusyRescanInterval;
++			}
++		}
++	}
++
+ 	void CpuThreadPool::PriorityLoop()
+ 	{
++		if constexpr (bounded_dispatch)
++			return DispatchWithDeadline();
++
+ 		std::size_t previous = work_threads_.size();
+ 		while (true)
+ 		{
+-			if constexpr (policy == WakePolicy::watch)
++			if constexpr (policy == WakePolicy::watch || policy == WakePolicy::park)
+ 			{
+-				if (!priority_waiter_.try_acquire_for(kBusyRescanInterval))
++				if (on_demand && idle_workers_.load(std::memory_order_relaxed) == work_threads_.size())
++				{
++					PATROL(Park());
++					priority_waiter_.acquire();
++				}
++				else if (!priority_waiter_.try_acquire_for(kBusyRescanInterval))
+ 				{
+ 					if (IsExitRequested())
+ 						break;
+-					std::size_t candidate = work_threads_.size();
+-					if (HasIdleWorkers())
+-					{
+-						for (std::size_t i = 0; i < work_threads_.size(); ++i)
+-						{
+-							if (work_threads_[i].Load() != 0)
+-							{
+-								candidate = i;
+-								break;
+-							}
+-						}
+-					}
+-					// Persistent nonempty queue, not necessarily the same job.
+-					if (candidate == previous && candidate < work_threads_.size())
+-						SignalPeer(candidate);
+-					previous = candidate;
++					InspectBacklog(previous);
+ 					continue;
+ 				}
+ 				previous = work_threads_.size();
+ 			}
+ 			else
+ 				priority_waiter_.acquire();
++			PATROL(Woken());
+ 			if (IsExitRequested())
+ 			{
+ 				break;
+@@ -333,6 +436,7 @@
+ 				}
+ 
+ 				(void)TryPushToWorker(std::move(task.job), ChooseLeastLoadedWorker());
++				PATROL(Dispatched());
+ 			}
+ 		}
+ 	}
+@@ -417,7 +521,7 @@
+ 
+ 	void CpuThreadPool::WorkThread::WakeIfWaitingLocked(CpuThreadPool& scheduler)
+ 	{
+-		Shard::WakeIfWaitingLocked([&scheduler] { scheduler.idle_workers_.fetch_sub(1, std::memory_order_relaxed); });
++		Shard::WakeIfWaitingLocked([&scheduler] { scheduler.LeaveIdle(); });
+ 	}
+ 
+ 	void CpuThreadPool::WorkThread::WakeIfWaiting(CpuThreadPool& scheduler)
+@@ -461,6 +565,10 @@
+ 		auto& source = work_threads_[worker_index];
+ 		for (std::size_t offset = 1; offset < work_threads_.size(); ++offset)
+ 		{
++#ifdef PATROL_TRACE
++			if (trace::Separate(worker_index, (worker_index + offset) % work_threads_.size()))
++				continue;
++#endif
+ 			auto& peer = work_threads_[(worker_index + offset) % work_threads_.size()];
+ 			if (!peer.IsWaitingHint())
+ 				continue;
+@@ -499,6 +607,10 @@
+ 		for (std::size_t offset = 0; offset < (before_sleep ? count : 1); ++offset)
+ 		{
+ 			const auto victim_index = (start + offset) % count;
++#ifdef PATROL_TRACE
++			if (trace::Separate(worker_index, victim_index))
++				continue;
++#endif
+ 			if (victim_index == worker_index)
+ 				continue;
+ #ifdef PRISM_RUNTIME_METRICS
+@@ -636,7 +748,12 @@
+ 				const bool peers_active
+ 				    = scheduler.idle_workers_.load(std::memory_order_relaxed) < scheduler.work_threads_.size();
+ #endif
+-				if (semaphore_.try_acquire_for(peers_active && policy != WakePolicy::watch ? kBusyRescanInterval : kIdleRescanInterval))
++				if (policy == WakePolicy::deep && !peers_active)
++				{
++					semaphore_.acquire();
++					break;
++				}
++				if (semaphore_.try_acquire_for(peers_active && policy != WakePolicy::watch && !on_demand ? kBusyRescanInterval : kIdleRescanInterval))
+ 				{
+ 					break;
+ 				}

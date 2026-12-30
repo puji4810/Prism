@@ -297,7 +297,7 @@ namespace prism
 		std::unique_ptr<Version> out(vset.NewVersion());
 		{
 			VersionSet::Builder builder(&vset, base);
-			builder.Apply(&edit);
+			builder.Apply(edit);
 			builder.SaveTo(out.get());
 		}
 
@@ -345,7 +345,7 @@ namespace prism
 		// Apply the edit with a mutex (required by LogAndApply)
 		std::shared_mutex mu;
 		mu.lock();
-		Status s = vset.LogAndApply(&edit, &mu);
+		Status s = vset.LogAndApply(edit, mu);
 		mu.unlock();
 		ASSERT_TRUE(s.ok()) << s.ToString();
 
@@ -394,7 +394,7 @@ namespace prism
 
 		std::shared_mutex mu;
 		mu.lock();
-		Status s = vset.LogAndApply(&edit1, &mu);
+		Status s = vset.LogAndApply(edit1, mu);
 		mu.unlock();
 		ASSERT_TRUE(s.ok()) << "LogAndApply with valid log_number should succeed: " << s.ToString();
 
@@ -433,7 +433,7 @@ namespace prism
 
 		std::shared_mutex mu;
 		mu.lock();
-		Status s = vset.LogAndApply(&edit, &mu);
+		Status s = vset.LogAndApply(edit, mu);
 		mu.unlock();
 		ASSERT_TRUE(s.ok()) << s.ToString();
 
@@ -469,7 +469,7 @@ namespace prism
 		first.SetLogNumber(0);
 		first.SetPrevLogNumber(8);
 		mu.lock();
-		Status s = vset.LogAndApply(&first, &mu);
+		Status s = vset.LogAndApply(first, mu);
 		mu.unlock();
 		ASSERT_TRUE(s.ok()) << s.ToString();
 		ASSERT_EQ(8u, vset.PrevLogNumber());
@@ -477,7 +477,7 @@ namespace prism
 		VersionEdit second;
 		second.SetLogNumber(1);
 		mu.lock();
-		s = vset.LogAndApply(&second, &mu);
+		s = vset.LogAndApply(second, mu);
 		mu.unlock();
 		ASSERT_TRUE(s.ok()) << s.ToString();
 
@@ -513,7 +513,7 @@ namespace prism
 		first.SetLogNumber(0);
 		first.SetPrevLogNumber(8);
 		mu.lock();
-		Status s = vset.LogAndApply(&first, &mu);
+		Status s = vset.LogAndApply(first, mu);
 		mu.unlock();
 		ASSERT_TRUE(s.ok()) << s.ToString();
 		ASSERT_EQ(8u, vset.PrevLogNumber());
@@ -522,7 +522,7 @@ namespace prism
 		second.SetLogNumber(1);
 		second.SetPrevLogNumber(0);
 		mu.lock();
-		s = vset.LogAndApply(&second, &mu);
+		s = vset.LogAndApply(second, mu);
 		mu.unlock();
 		ASSERT_TRUE(s.ok()) << s.ToString();
 
@@ -557,7 +557,7 @@ namespace prism
 		first.AddFile(0, 10, 64 * 1024, InternalKey("a", 100, kTypeValue), InternalKey("b", 100, kTypeValue));
 		std::shared_mutex mu;
 		mu.lock();
-		Status s = vset.LogAndApply(&first, &mu);
+		Status s = vset.LogAndApply(first, mu);
 		mu.unlock();
 		ASSERT_TRUE(s.ok()) << s.ToString();
 
@@ -569,7 +569,7 @@ namespace prism
 		second.RemoveFile(0, 10);
 		second.AddFile(0, 20, 64 * 1024, InternalKey("c", 100, kTypeValue), InternalKey("d", 100, kTypeValue));
 		mu.lock();
-		s = vset.LogAndApply(&second, &mu);
+		s = vset.LogAndApply(second, mu);
 		mu.unlock();
 		ASSERT_TRUE(s.ok()) << s.ToString();
 
@@ -628,7 +628,7 @@ namespace prism
 		VersionEdit edit;
 		{
 			std::unique_lock lock(mu);
-			ASSERT_TRUE(versions.LogAndApply(&edit, &mu).ok());
+			ASSERT_TRUE(versions.LogAndApply(edit, mu).ok());
 		}
 		EXPECT_GT(wal, versions.ManifestFileNumber());
 		EXPECT_GT(versions.NewFileNumber(), wal);

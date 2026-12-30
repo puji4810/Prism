@@ -191,7 +191,7 @@ namespace prism
 		try
 		{
 			if (auto* pool = executor_.As<CpuThreadPool>())
-				pool->SubmitJob(detail::ScopedJob{ children_, std::move(job) });
+				pool->SubmitScoped(children_, std::move(job));
 			else
 				executor_.Submit(std::move(job));
 		}

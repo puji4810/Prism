@@ -90,7 +90,7 @@ namespace prism
 			Builder(VersionSet* vset, Version* base);
 			~Builder();
 
-			void Apply(const VersionEdit* edit);
+			void Apply(const VersionEdit& edit);
 			void SaveTo(Version* v);
 
 		private:
@@ -114,7 +114,9 @@ namespace prism
 		Version* current() const { return current_; }
 		const InternalKeyComparator* Comparator() const { return icmp_; }
 
-		Status LogAndApply(VersionEdit* edit, std::shared_mutex* mu);
+		// The caller holds mu exclusively and serializes installs even while
+		// LogAndApply temporarily releases mu for MANIFEST I/O.
+		Status LogAndApply(VersionEdit& edit, std::shared_mutex& mu);
 		Status Recover(bool* save_manifest);
 		Status WriteSnapshot(log::Writer* log);
 

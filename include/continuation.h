@@ -51,6 +51,7 @@ namespace prism
 		    : target_(target)
 		{
 		}
+
 		void Bind(ResumeTarget target) noexcept { target_ = target; }
 
 		void Start(std::coroutine_handle<> handle, CpuThreadPool* fallback = nullptr, bool allow_caller_inline = false) noexcept

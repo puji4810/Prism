@@ -118,7 +118,7 @@ namespace prism
 		auto InvokeResultType(...) -> std::type_identity<std::invoke_result_t<Fn>>;
 
 		template <typename Fn>
-		using InvokeResult = typename decltype(InvokeResultType<Fn>(0))::type;
+		using InvokeResult_t = typename decltype(InvokeResultType<Fn>(0))::type;
 	}
 
 	template <typename T>
@@ -443,6 +443,7 @@ namespace prism
 		void RequestStop() noexcept;
 		bool StopRequested() const noexcept;
 		StopToken GetStopToken() const;
+
 		// A worker on the target CPU pool can run pending children here.
 		void Join();
 
@@ -506,7 +507,7 @@ namespace prism
 		template <typename Work, typename Apply>
 		auto SubmitOperation(Work&& work, Apply&& apply)
 		{
-			using Result = detail::InvokeResult<Work>;
+			using Result = detail::InvokeResult_t<Work>;
 			auto state = std::make_shared<OperationState<Result>>(GetStopToken(), *quarantine_, std::forward<Apply>(apply));
 
 			StopToken token = GetStopToken();

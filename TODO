@@ -1,0 +1,109 @@
+# Prism TODO
+
+审查前几个提交期间，讨论到的待做优化先记在这里，等审查结束后再分步推进。
+
+## 近期重点
+
+### 1. 降低 Continuation 恢复和协作式让出（Yield）的成本
+
+[热读分段测量](docs/benchmarks/hot-read-budget-20261222/README.md)中，32 客户端最慢的 1% 请求几乎都发生了让出，约 99% 的时间花在投递之后。调小预算已改善中等并发下的 P99，64、128 客户端仍受排队影响。
+
+- [ ] 在 `continuation_bench` 中分开测量立即完成、本地 Yield 和跨线程恢复。把投递后的耗时拆成入队、排队、出队和恢复，另测单客户端写从 WAL 完成到调用方恢复的耗时。
+- [ ] 优化 `Continuation::TrySuspend` 和 `SubmitContinuation` 的本地路径。评估立即完成时可省的原子操作和本地重新入队的锁、唤醒开销。保留跨线程握手、显式 `ResumeOn` 优先、恰好恢复一次和递归深度限制。
+- [ ] 用 1、8、16、32、64、128 客户端复测自适应预算。一起看吞吐、单次请求 P99/P99.9 和首个结果 P95，避免靠延迟其他客户端首次运行来改善单次读延迟。
+
+### 2. 补齐所有写路径的异步 I/O
+
+同步和异步写共用 `WriteCoordinator`。WAL 追加与按需同步、写入空间等待、备用 WAL 和锁外 MemTable 写入均已实现。后续保持每库一个在途写组，按 FIFO 提交，写入 MemTable 成功后再发布可见序列号。
+
+- [ ] **将阻塞回退移出 `IoDispatcher::PumpLoop`**。提交失败或收到不支持操作的完成事件时，交给 `BlockingIoExecutor` 执行阻塞读、写和 fsync。注入慢回退，确认其他完成事件仍能及时处理，关闭时没有遗漏或重复回调。
+- [ ] **为 `AsyncWritableFile` 建立每个文件独立的有序队列**，替换 `WriteWithDispatcher` 的 `done.acquire()`。由完成事件推进 Append、Flush、Sync、Close，保证同一文件的顺序、偏移和缓冲区寿命。一个慢文件不应卡住其他文件。
+- [ ] **补齐 WAL 轮转的异步步骤**。覆盖备用日志未命中时的创建、预创建失败后的重试和旧日志关闭。保留阻塞 I/O 回退，完成后重新检查关闭状态和后台错误。
+- [ ] 核对 [WAL 追加前的批次校验](docs/adr/0002-commit-side-write-path-before-fully-event-driven-writes.md)。构造记录数错误和截断的批次，验证写入 WAL 前能拒绝坏数据，失败时不推进可见序列号。
+- [ ] **异步写出 Flush 和 Compaction 的 SST**，按完成事件推进创建、分块写入、同步、关闭和校验。限制在途输出字节数，保持未发布文件受保护，取消或构建失败时安全清理。
+- [ ] **异步更新 MANIFEST 和 CURRENT**。保持[每库串行发布](docs/adr/0003-parallel-flush-build-serialized-install.md)。发起 I/O 后让提交者也能归还后台线程，由完成事件推进快照写入、edit 追加、目录与文件同步、CURRENT 更新。提交期间保留安装槽、候选 Version、编码缓冲区和 Guard。完成后加锁发布读视图，再处理下一批。结果不确定时保留可能被引用的 SST。扩展[阻塞 MANIFEST 的测试](tests/compaction_cancellation_test.cpp#L603)，验证其他库能复用提交者所在的线程。
+- [ ] 让**建库、恢复与关闭**复用上述流程，覆盖 WAL 重放刷表和过期文件清理。用短写、同步失败、写入中关闭、异常退出重开验证错误传播、快照可见性和 WAL 恢复。多库共享 Runtime 时验证慢库不拖住其他库。
+
+### 3. 优化分片缓存与冷读
+
+[`NewLRUCache`](src/cache.cpp) 已固定分成 64 片。TableCache 按表项数计算容量，默认 BlockCache 按字节计算容量，两者需要分别测量。
+
+- [ ] 增加能实际填充缓存的 SST 读基准。现有 SST 流水线使用 `fill_cache=false`，保留作对照。区分 MemTable 命中、表命中、块命中和冷读，记录各分片锁等待、占用、淘汰、命中率及底层读请求数。
+- [ ] 在相同总容量下比较分片数和容量分配，覆盖小缓存、均匀访问、热点表和热点块。根据争用和容量闲置情况决定是否开放配置。验证并发替换、驱逐和最后一个 Handle 释放时的生命周期。
+- [ ] 合并同一 SST 的并发冷打开和同一数据块的重复读取。保留各请求的快照、校验和 `fill_cache` 语义，单个等待者取消不影响其余请求。按层统计读放大、I/O 回退和完成到恢复的延迟。
+
+## 后续工作
+
+### 简化版本发布并缩短 DB 持锁时间
+
+2026-12-24 在本机用 `continuation_bench` 测量 32 客户端、256 KiB 写缓冲的热点写。默认模式与并行 Flush 各跑 3 次，剔除每次首次建 MANIFEST 后共 522 次调用。`LogAndApply` 内两段持锁时间之和的中位数为 6.23 µs，锁外耗时中位数为 4.95 ms。这组数据不包含外层调度和读视图发布。
+
+- [ ] 简化 [`DrainReadyInstallsLocked`](src/db_impl.cpp#L1795) 的就绪选择。每轮只判断一次两个槽的就绪状态，保留同时就绪时先 Flush、再让 Merge 推进的顺序。构建方预先整理合并输入删除项、输出元数据和字节数，安装时根据最新 Version 校验冲突、决定 Flush 层级。
+- [ ] 单独评估 [MANIFEST 目录同步](util/env_posix.cpp#L347)。[并行 Flush 热点写](docs/benchmarks/parallel-flush-20261222/README.md#L27)中，每进程目录同步和文件同步累计耗时的中位数分别为 356 ms 和 371 ms。尝试在所需文件都创建后提前同步目录，与 SST 校验或上一批提交重叠。仅在确认所有依赖的目录项已持久化时省去重复同步，先测只移动层级的 Merge。用超过 64 KiB 缓冲区的大 edit 验证 [Append](util/env_posix.cpp#L298) 提前写出时的持久化顺序，覆盖目录同步失败和崩溃重开。
+- [ ] 简化 [`CommitVersionLocked`](src/db_impl.cpp#L1754) 的成功和失败分支，统一释放安装槽。失败时保留输出并记录错误，成功时更新读视图、解除文件保护。仅在 Flush 成功发布后释放对应的 immutable 并唤醒写组。保留建库和恢复期间无 `TableJob` 的调用。
+- [ ] 将合并日志输出、[`LogAndApply`](src/version_set.cpp#L370) 新建 MANIFEST 与写快照、失败时关闭和删除文件移到 DB 锁外。补测大量 SST 下的 `Builder::SaveTo` 排序、`InstallSuperVersion` 和旧版本回收，区分持锁时间、后台线程占用和等待发布的时间。
+- [ ] 若锁内构建版本成为瓶颈，固定基础 Version 和元数据快照后再移出构建工作。先隔离 `Builder::Apply` 对 `compact_pointer_` 的修改。保持安装槽跨越解锁区间，验证并发 WAL 轮转、序列号预留、关闭及 MANIFEST 失败恢复。
+- [ ] 后续检查 `Builder::SaveTo`、`Finalize`、`WriteSnapshot` 等必传借用参数能否统一采用引用。单独审查 `AppendVersion` 从 `unique_ptr` 向引用计数移交新版本的所有权。
+
+### 简化 TableJob 与文件回收
+
+- [ ] 让 [`TableJob`](src/db_impl.cpp#L750) 只保存构建结果和调度状态，去掉 `DBImpl& db`。由 `DBImpl` 负责锁、文件号预留和输出处理。将 `DeferLocked` 中的 Guard 移交和计时放到延迟发布的逻辑旁。
+- [ ] 合并 `ReleaseLocked`、`RetireLocked`、`DiscardLocked` 的处理逻辑，按结果区分三种去向。发布成功后由 Version 接管。确定丢弃的文件在删除完成前留在 `pending_outputs_`。只有 MANIFEST 提交结果不确定的文件转入 `retained_outputs_`，留待重开时判断。
+- [ ] 缩短 [正常回收旧文件](src/db_impl.cpp#L1362) 时的持锁时间。锁内确认文件已失效并收集文件号和路径，锁外依次执行 `TableCache::Evict` 和 `RemoveFile`，避免最后一个缓存引用触发的 `close` 或 `munmap` 占用 DB 锁。
+- [ ] 优先完成 SST 和 MANIFEST 异步写入，再评估让废弃输出和正常过期文件共用批量清理流程。先用 `BlockingIoExecutor` 按批提交，限制在途批次，用 `Operations::Guard` 让 `Close()` 等待清理结束。覆盖并发扫描、重复删除、删除失败和关闭重开，复用[取消与恢复测试](tests/compaction_cancellation_test.cpp)。
+
+此前 32 客户端、256 KiB 写缓冲的热点写跟踪中，默认模式和并行 Flush 分别回收了 74 和 85 个旧 SST，均未触发 `DiscardLocked`。后续对比批量清理前后的后台排队、写入 P99.9 和关闭耗时，再决定是否增加原生异步 `unlink`。
+
+### 写入尾延迟与背压
+
+- [ ] 定位[并行 Flush](docs/benchmarks/parallel-flush-20261222/README.md) 的 P99.9 回退。此前 10 组热点写中有 8 组回退。按轮转对齐慢写、immutable 等待、SST 同步、等待发布、目录和 MANIFEST 同步。先测 256 KiB 热点写与顺序写，再用默认 4 MiB 复核，期间保持并行 Flush 默认关闭。
+- [ ] 对照 L0 固定 1 ms 降速、[有界补组](docs/benchmarks/write-refill-20261222/README.md)和 `FlushPacer`，评估按积压量与合并速度调节延迟。此组实验固定单张 immutable，保留写队列上限和 L0 停写条件，观察 P99.99、积压峰值及排空时间。
+
+### 评估多张 immutable MemTable 与并行 Flush
+
+现有 `enable_parallel_flush` 允许 Flush 与 Merge 并行。单库仍只有一张 immutable，直到版本发布成功才释放。[下一次轮转](src/db_impl.cpp#L1970)遇到槽位被占用时，写组登记重试并让出写执行器。
+
+- [ ] 先测一张 mutable、最多两张 immutable、一次构建一个 SST。按冻结顺序维护有界队列，每项关联 MemTable、对应 WAL 和 Flush 状态。可用固定双槽或 `vector<unique_ptr<TableJob>>` 保持任务地址稳定。按积压字节调整 `FlushPacer`，队列满时继续背压。
+- [ ] 再允许两个 Flush 的 SST 构建和异步 I/O 重叠，单独限制在途数量和字节数。按冻结顺序预留 SST 文件号，保持 L0 按文件号从新到旧查找。允许后一个先完成构建，MANIFEST 只按队首连续就绪的顺序串行发布。
+- [ ] 评估 Flush 组提交。提交开始时只取队首连续就绪的任务，不等下一张表，不追加到已在同步的批次。合成一条 `VersionEdit`，共用一次 MANIFEST 同步和一次读视图发布。先统一落 L0，再评估考虑批内重叠的选层。只有整批成功才推进 WAL 恢复下界并释放对应的 immutable。统计自然成批比例、每张表的同步次数、轮转等待和 P99.9。
+- [ ] 更新 `SuperVersion`、点读和迭代器，确保所有未发布表均可读，点读从新到旧。写 MANIFEST 时将恢复下界设为下一张待发布表的 WAL 号，若无下一张才使用当前 WAL 号。验证乱序完成、同键覆盖与删除、快照、提交失败、关闭和崩溃重开。
+- [ ] 对比单槽单构建、双槽单构建、双槽双构建。分别测突发写和持续写的轮转等待、吞吐、P99.9、内存峰值、WAL 保留量和 L0 积压，区分增加缓冲与提高刷盘速度的收益。
+
+### 结构化并发与有界读请求
+
+- [ ] **评估父子协程间的对称转移**。设计 `Task<T>` 时，尝试在等待子协程和子协程最终挂起时由 `await_suspend()` 返回目标句柄。遵守显式 `ResumeOn` 和内联预算，必要时重新投递。用长协程链测量栈深度、切换耗时和同池其他任务的 P99 等待时间。
+- [ ] 单独评估 I/O 回调和[写组批量恢复](src/write_coordinator.cpp#L349)中的递归恢复。对比 [Dispatch](include/continuation.h#L98) 现有的深度限制与线程本地队列循环恢复（Trampoline），验证恢复顺序、恰好恢复一次和[空队列下的递归深度](tests/async_op_test.cpp#L327)。保留现有保护，待实测后再决定是否替换。
+- [ ] **梳理结构化协程能简化的 DB 操作**。逐条标出可改为顺序 `co_await` 的回调链、可并发启动后统一等待的子任务，以及仍需串行协调的步骤。记录能删掉的手写状态和必须保留的顺序约束。
+  - 读路径先看 [SST 冷读](src/db_impl.cpp#L2368)中的开表、读块与逐文件查找，保留同一键的查找顺序。对照 `MultiGetAsync` 和迭代器预取，找出适合有界并发的独立读取。
+  - 写路径检查 [写组从 WAL 到提交的回调](src/write_coordinator.cpp#L287)和 [Flush、Merge 构建完成后的等待](src/db_impl.cpp#L1795)。保留写组 FIFO 和每库串行发布 MANIFEST 的约束。
+- [ ] **重构 [TaskScope](src/task_scope.h#L410)，明确与 [OperationScope](src/operation_scope.h#L18) 的职责边界**。`TaskScope` 管理一组子任务的取消、错误和等待，保留 `JoinAsync()` 与同池同步 `Join()` 的协助执行能力。支持子协程挂起后继续跟踪，直到最后一次相关 I/O 回调结束。`OperationScope` 管理 DB 操作准入和关闭排空，允许 `Guard` 跨执行器移交。用[延迟安装 SST](src/db_impl.cpp#L769)验证构建任务返回后由谁持有、何时释放 `Guard`，确保 `CloseAsync` 不会提前完成。
+- [ ] **评估在 `TaskScope` 内复用 `OperationScope` 的 Guard 和计数机制**。对比直接内嵌 `OperationScope<1>` 与抽取共用计数逻辑。区分 [一次性关闭准入](src/operation_scope.h#L85) 和 [可重复提交、多等待者的 Join](tests/structured_task_test.cpp#L276)。验证提交被拒、Guard 移交、最后一个回调与等待者登记并发时，每个子任务只结算一次。
+- [ ] **允许子任务按阶段响应取消和超时**。`TaskScope` 传播停止请求，子操作决定能否中止、如何清理及返回什么结果。检查 [OperationState::Complete](src/task_scope.h#L188) 在取消后统一跳过 `Apply` 的行为。让取消与阶段切换有明确先后，必要的提交和清理结束后才能释放 Guard。覆盖迟到回调、协程帧销毁和 `CloseAsync` 交错的情况。
+  - 读请求未开始时可跳过，在途读保留缓冲区直到 I/O 完成。写请求先支持排队时取消，已预留序列号的写组由协调器完成并返回实际结果。
+  - Flush 和 Compaction 在安装前可放弃并清理未发布的 SST。[MANIFEST 提交](src/db_impl.cpp#L1754)开始后等待实际结果，结果不确定时保留可能被引用的文件。
+- [ ] 为冷读和 `IoDispatcher` 限制在途请求数、字节数和等待队列，明确过载时如何等待或返回 `Busy`。
+- [ ] 在上述约束下评估 `MultiGetAsync` 和异步迭代器预取。验证并发度上限、快照一致性、部分失败和提前结束扫描时的资源释放。
+
+### Executor 与 AsyncRuntime
+
+- [ ] **整理执行器的命名与模块边界**。评估将 [CpuThreadPool](include/scheduler.h#L460)、[BlockingExecutor](src/async_runtime.h#L61) 和 [SerialExecutor](src/async_runtime.h#L127) 放在同一模块，并将 `CpuThreadPool` 改名为 `CpuExecutor`。各执行器负责内部调度，[AsyncRuntime](src/async_runtime.h#L182) 负责组合执行器、分配线程预算和管理 I/O 资源。明确 CPU 池由外部提供，其余执行器由 Runtime 持有。
+- [ ] **评估 CPU 与阻塞执行器还能共用哪些机制**。从已共享的 [WorkerShard](include/scheduler.h#L310) 出发，对照任务分配、工作窃取、负载共享和睡眠唤醒流程。保留独立线程池，区分 CPU 池的巡查、协程恢复预算和子任务协助执行与阻塞池的定时扫描。对比改动前后的吞吐、唤醒延迟和空闲 CPU 开销，验证阻塞负载下协程仍能及时恢复，再决定合并范围。
+
+### Worker 与 TaskScope
+
+- [ ] 复测同步 `Join()` 直接认领子任务后的代价。混合队列中父任务更快完成，但整批耗时曾增加约 8%。分别测父任务等待、无关任务延迟、整批排空和 `JoinAsync()` 开销，覆盖窃取、嵌套等待和满池场景。
+- [ ] 分开测量 [HelpChildren](util/scheduler.cpp#L135) 连续执行子任务、同步 Join 等待其他 Worker 和父任务返回后首次 Yield 的耗时。先验证将父预算移到循环外保存、退出时一次恢复，覆盖嵌套 Join。若协助期间积压了无关任务，再对照仅按当前队列深度下调父任务剩余额度的方案。保留零余额和空队列续额规则，不因预算耗尽停止认领子任务。对比无关短任务 P99.9、父任务完成时间和吞吐。
+- [ ] 检查 CPU Worker 和 I/O 回调中等待同池工作的路径。协程优先用 `JoinAsync()`，同步协助执行前释放子任务所需的锁。隔离已知阻塞调用，验证单个 I/O Worker 和 CPU 满池时仍能推进。
+- [ ] 对实际入队的 `InlineJob` 统计捕获大小、堆分配、引用计数和窃取时的移动成本。保留编译器可内联的即时 lambda。
+- [ ] 对比 [`InlineJob::Emplace`](include/scheduler.h#L76) 的四个函数指针与按 `Fn` 共享的静态操作表。本机 GCC 16.2、`-O3 -DNDEBUG`、关闭指标时，临时原型使队列元素从 176 B 降到 160 B，libstdc++ 的 deque 每块从 2 项增至 3 项。单线程每批 2048 项的入队、移出、调用和析构约从 12.5 降到 9.9 ns/项，但随机混合 16 种预构建任务的调用从 4.6 升到 5.2 ns/项。用真实读写负载复测吞吐、窃取和 P99，再决定是否采用。
+- [ ] 在真实队列中测量 `ExecutorRef` 改用 `Job&&` 转发后的吞吐和延迟。[回归测试](tests/scheduler_context_test.cpp#L40)已验证已有内联任务只在模拟执行器按值接收时移动一次。
+
+## 按需实验
+
+- 若大量并发子任务的内存占用成为瓶颈，测量 `ChildSlot` 峰值数和分块利用率，再评估把同一 `ChildGroup` 内的 `older/newer` 链接改成紧凑索引。保留跨组 Worker 队列的直接链接和 [`Add` 的引用返回值](util/scheduler.cpp#L38)，比较实际节点大小和窃取、认领耗时。
+- 统一有格式约束的字符串常量。让 SST [写入](include/table/table_builder.cpp#L236)和[读取](include/table/table.cpp#L88)共用 `"filter."` 前缀，保持旧表兼容。[文件名解析](src/filename.cpp#L89)用同一常量匹配 `"MANIFEST-"` 并取得长度，保留 POSIX 同步路径对 `"MANIFEST"` 的现有匹配范围。
+- 改造 [AsyncWritableFile](src/async_env.cpp#L350) 的有序队列时，集中处理四种操作重复的 `"file closed"` 错误，保留提交前和执行时的关闭检查。
+- [BenchName 和 PhaseName](benchmark/kv_bench_lib.cpp#L1213) 只返回固定名称，可改用静态字符串并更新打印调用，保留未知值回退。优先考虑参数解析和输出共用一份名称表。
+- 大线程池中对照 `PreferIdleWorker` 线性扫描和空闲位图，计入状态更新争用及超过 64 个 Worker 的情况。以端到端吞吐、唤醒延迟和空闲 CPU 开销判断收益。
+- 若第三方阻塞无法隔离，评估逐队列停滞检测和有上限的补偿线程。检查 CPU 超额订阅时的误判和嵌套阻塞，默认不扩容。
+- 若单写组成为瓶颈，再评估多组 WAL 流水线。另测紧随 `sync=true` 的 `sync=false` 请求能否并入同一写组，共用一次 fsync。两项实验都需明确跨轮转顺序、持久性、失败传播和关闭语义。
